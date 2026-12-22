@@ -1,0 +1,596 @@
+use ego_tree::NodeRef;
+use scraper::{ElementRef, Html, Node};
+use std::{collections::HashSet, sync::Arc};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Format {
+    #[default]
+    Markdown,
+    Plain,
+    Html,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Ink {
+    pub bold: bool,
+    pub italic: bool,
+    pub strike: bool,
+    pub underline: bool,
+    pub mono: bool,
+    pub link: Option<Arc<str>>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Span {
+    pub text: String,
+    pub ink: Ink,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub enum Align {
+    #[default]
+    Start,
+    Center,
+    End,
+}
+
+#[derive(Debug, Default)]
+pub struct Cell {
+    pub spans: Vec<Span>,
+    pub align: Align,
+    pub colspan: usize,
+}
+
+#[derive(Debug, Default)]
+pub struct TableRow {
+    pub cells: Vec<Cell>,
+    pub header: bool,
+}
+
+#[derive(Debug)]
+pub enum Body {
+    Text(Vec<Span>),
+    Rule,
+    Table(Vec<TableRow>),
+}
+
+#[derive(Debug)]
+pub struct Block {
+    pub body: Body,
+    pub heading: u8,
+    pub code: bool,
+    pub depth: u8,
+    pub quote: u8,
+    pub marker: String,
+    pub anchors: Vec<String>,
+}
+
+#[derive(Default)]
+struct Flow {
+    spans: Vec<Span>,
+    space: bool,
+}
+
+impl Flow {
+    fn push(&mut self, s: &str, ink: &Ink) {
+        if s.is_empty() {
+            return;
+        }
+        if let Some(last) = self.spans.last_mut().filter(|span| span.ink == *ink) {
+            last.text.push_str(s);
+        } else {
+            self.spans.push(Span {
+                text: s.to_owned(),
+                ink: ink.clone(),
+            });
+        }
+    }
+
+    fn text(&mut self, s: &str, ink: &Ink) {
+        for run in s.split_inclusive(|c| matches!(c, ' ' | '\n' | '\r' | '\t' | '\x0c')) {
+            let text = run.trim_end_matches([' ', '\n', '\r', '\t', '\x0c']);
+            if !text.is_empty() {
+                if self.space
+                    && self
+                        .spans
+                        .last()
+                        .is_some_and(|span| !span.text.ends_with('\n'))
+                {
+                    self.push(" ", ink);
+                }
+                self.push(text, ink);
+                self.space = false;
+            }
+            self.space |= text.len() != run.len();
+        }
+    }
+}
+
+#[derive(Default)]
+struct Builder {
+    blocks: Vec<Block>,
+    flow: Flow,
+    depth: u8,
+    quote: u8,
+    heading: u8,
+    marker: String,
+    anchors: Vec<String>,
+    used_anchors: HashSet<String>,
+}
+
+type Dom<'a> = NodeRef<'a, Node>;
+
+fn ignored(name: &str) -> bool {
+    matches!(
+        name,
+        "script"
+            | "style"
+            | "head"
+            | "template"
+            | "iframe"
+            | "object"
+            | "embed"
+            | "svg"
+            | "math"
+            | "noscript"
+            | "title"
+    )
+}
+
+fn link_target(s: &str) -> Option<Arc<str>> {
+    let clean = s.trim();
+    if clean.is_empty() || clean.chars().any(char::is_control) {
+        return None;
+    }
+    let lower = clean.to_ascii_lowercase();
+    if clean.starts_with('#')
+        || lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("mailto:")
+    {
+        Some(clean.into())
+    } else {
+        None
+    }
+}
+
+fn raw_text(node: Dom<'_>, into: &mut String) {
+    let mut stack = vec![node];
+    while let Some(node) = stack.pop() {
+        if let Node::Text(text) = node.value() {
+            into.push_str(text);
+        } else if !node
+            .value()
+            .as_element()
+            .is_some_and(|e| ignored(e.name()) || e.attr("hidden").is_some())
+        {
+            stack.extend(node.children().rev());
+        }
+    }
+}
+
+impl Builder {
+    fn emit(&mut self, body: Body, code: bool) {
+        self.blocks.push(Block {
+            body,
+            heading: self.heading,
+            code,
+            depth: self.depth,
+            quote: self.quote,
+            marker: std::mem::take(&mut self.marker),
+            anchors: std::mem::take(&mut self.anchors),
+        });
+    }
+
+    fn flush(&mut self) {
+        if !self.flow.spans.is_empty() {
+            let flow = std::mem::take(&mut self.flow);
+            self.emit(Body::Text(flow.spans), false);
+        } else {
+            self.flow.space = false;
+        }
+    }
+
+    fn children(&mut self, node: Dom<'_>, ink: &Ink, budget: u16) {
+        for ch in node.children() {
+            self.visit(ch, ink, budget - 1);
+        }
+    }
+
+    fn visit(&mut self, node: Dom<'_>, ink: &Ink, budget: u16) {
+        if budget == 0 {
+            return;
+        }
+        let Some(element) = node.value().as_element() else {
+            if let Node::Text(text) = node.value() {
+                self.flow.text(text, ink);
+            }
+            return;
+        };
+        let tag = element.name();
+        if ignored(tag) || element.attr("hidden").is_some() {
+            return;
+        }
+        let heading = match tag {
+            "h1" => 1,
+            "h2" => 2,
+            "h3" => 3,
+            "h4" => 4,
+            "h5" => 5,
+            "h6" => 6,
+            _ => 0,
+        };
+        let block = heading > 0
+            || matches!(
+                tag,
+                "p" | "div"
+                    | "section"
+                    | "article"
+                    | "header"
+                    | "footer"
+                    | "main"
+                    | "aside"
+                    | "figure"
+                    | "figcaption"
+                    | "details"
+                    | "summary"
+                    | "dt"
+                    | "dd"
+                    | "dl"
+                    | "address"
+            );
+        if let Some(id) = element
+            .attr("id")
+            .or_else(|| (tag == "a").then(|| element.attr("name")).flatten())
+        {
+            if block {
+                self.flush();
+            }
+            self.anchors.push(id.to_owned());
+            self.used_anchors.insert(id.to_owned());
+        } else if heading > 0 {
+            self.flush();
+            let mut title = String::new();
+            raw_text(node, &mut title);
+            let slug = slug::slugify(title);
+            if !slug.is_empty() {
+                let mut id = slug.clone();
+                let mut n = 1;
+                while !self.used_anchors.insert(id.clone()) {
+                    id = format!("{slug}-{n}");
+                    n += 1;
+                }
+                self.anchors.push(id);
+            }
+        }
+        match tag {
+            "br" => {
+                self.flow.space = false;
+                self.flow.push("\n", ink);
+            }
+            "hr" => {
+                self.flush();
+                self.emit(Body::Rule, false);
+            }
+            "pre" => {
+                self.flush();
+                let mut text = String::new();
+                raw_text(node, &mut text);
+                if text.ends_with('\n') {
+                    text.pop();
+                }
+                self.emit(
+                    Body::Text(vec![Span {
+                        text,
+                        ink: Ink {
+                            mono: true,
+                            ..ink.clone()
+                        },
+                    }]),
+                    true,
+                );
+            }
+            "blockquote" => {
+                self.flush();
+                self.quote += 1;
+                self.children(node, ink, budget);
+                self.flush();
+                self.quote -= 1;
+            }
+            "ul" | "ol" => {
+                self.flush();
+                self.depth += 1;
+                let reversed = element.attr("reversed").is_some();
+                let items = node
+                    .children()
+                    .filter(|ch| ch.value().as_element().is_some_and(|e| e.name() == "li"));
+                let mut index: i64 = element
+                    .attr("start")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or_else(|| {
+                        if reversed {
+                            items.clone().count() as i64
+                        } else {
+                            1
+                        }
+                    });
+                for item in items {
+                    if let Some(n) = item
+                        .value()
+                        .as_element()
+                        .and_then(|e| e.attr("value"))
+                        .and_then(|s| s.parse().ok())
+                    {
+                        index = n;
+                    }
+                    self.marker = if tag == "ol" {
+                        format!("{index}.")
+                    } else {
+                        "•".into()
+                    };
+                    self.children(item, ink, budget);
+                    self.flush();
+                    if !self.marker.is_empty() {
+                        self.emit(
+                            Body::Text(vec![Span {
+                                text: " ".into(),
+                                ink: ink.clone(),
+                            }]),
+                            false,
+                        );
+                    }
+                    index = if reversed {
+                        index.saturating_sub(1)
+                    } else {
+                        index.saturating_add(1)
+                    };
+                }
+                self.depth -= 1;
+            }
+            "input" => {
+                if element
+                    .attr("type")
+                    .is_some_and(|t| t.eq_ignore_ascii_case("checkbox"))
+                {
+                    let checked = element.attr("checked").is_some();
+                    if !self.marker.is_empty() && self.flow.spans.is_empty() {
+                        self.marker = if checked { "[x]" } else { "[ ]" }.into();
+                    } else {
+                        self.flow.text(if checked { "[x] " } else { "[ ] " }, ink);
+                    }
+                }
+            }
+            "img" => {
+                let alt = element
+                    .attr("alt")
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Image");
+                self.flow.text(
+                    &format!("[{alt}]"),
+                    &Ink {
+                        link: ink
+                            .link
+                            .clone()
+                            .or_else(|| element.attr("src").and_then(link_target)),
+                        ..ink.clone()
+                    },
+                );
+            }
+            "table" => {
+                self.flush();
+                let mut rows = Vec::new();
+                fn read_rows(node: Dom<'_>, rows: &mut Vec<TableRow>, ink: &Ink, budget: u16) {
+                    if budget <= 1 {
+                        return;
+                    }
+                    for ch in node.children() {
+                        let Some(e) = ch.value().as_element() else {
+                            continue;
+                        };
+                        match e.name() {
+                            "thead" | "tbody" | "tfoot" => read_rows(ch, rows, ink, budget - 1),
+                            "tr" => {
+                                let mut row = TableRow::default();
+                                for el in ch.children().filter_map(ElementRef::wrap) {
+                                    if !matches!(el.value().name(), "th" | "td") {
+                                        continue;
+                                    }
+                                    let header = el.value().name() == "th";
+                                    row.header |= header;
+                                    let mut nested = Builder::default();
+                                    nested.children(
+                                        *el,
+                                        &Ink {
+                                            bold: header,
+                                            ..ink.clone()
+                                        },
+                                        budget - 1,
+                                    );
+                                    nested.flush();
+                                    let mut spans = Vec::new();
+                                    for block in nested.blocks {
+                                        if let Body::Text(text) = block.body {
+                                            if !spans.is_empty() {
+                                                spans.push(Span {
+                                                    text: "\n".into(),
+                                                    ink: Ink::default(),
+                                                });
+                                            }
+                                            spans.extend(text);
+                                        }
+                                    }
+                                    let style = el.attr("style").unwrap_or_default();
+                                    let align = el.attr("align").or_else(|| {
+                                        style.split(';').find_map(|part| {
+                                            let (key, value) = part.split_once(':')?;
+                                            (key.trim().eq_ignore_ascii_case("text-align"))
+                                                .then_some(value.trim())
+                                        })
+                                    });
+                                    row.cells.push(Cell {
+                                        spans,
+                                        align: match align {
+                                            Some("center") => Align::Center,
+                                            Some("right") => Align::End,
+                                            _ => Align::Start,
+                                        },
+                                        colspan: el
+                                            .attr("colspan")
+                                            .and_then(|s| s.parse::<usize>().ok())
+                                            .unwrap_or(1)
+                                            .clamp(1, 16),
+                                    });
+                                }
+                                if !row.cells.is_empty() {
+                                    rows.push(row);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                read_rows(node, &mut rows, ink, budget);
+                if !rows.is_empty() {
+                    self.emit(Body::Table(rows), false);
+                }
+            }
+            _ => {
+                let mut style = ink.clone();
+                match tag {
+                    "strong" | "b" | "summary" => style.bold = true,
+                    "em" | "i" | "cite" => style.italic = true,
+                    "s" | "del" | "strike" => style.strike = true,
+                    "u" | "ins" => style.underline = true,
+                    "code" | "kbd" | "samp" => style.mono = true,
+                    "a" => style.link = element.attr("href").and_then(link_target),
+                    _ => {}
+                }
+                if block {
+                    self.flush();
+                }
+                let previous = self.heading;
+                if heading > 0 {
+                    self.heading = heading;
+                    style.bold = true;
+                }
+                self.children(node, &style, budget);
+                if block {
+                    self.flush();
+                }
+                self.heading = previous;
+            }
+        }
+    }
+}
+
+pub fn parse(input: &str, format: Format) -> Vec<Block> {
+    let mut b = Builder::default();
+    match format {
+        Format::Plain => {
+            // Keep indentation and line breaks. Separate lines also let the first viewport
+            // lay out without shaping every line of a long command output.
+            for line in input.lines() {
+                b.emit(
+                    Body::Text(vec![Span {
+                        text: line.to_owned(),
+                        ink: Ink::default(),
+                    }]),
+                    false,
+                );
+            }
+        }
+        Format::Markdown | Format::Html => {
+            let markdown;
+            let html = if format == Format::Markdown {
+                let mut options = comrak::Options::default();
+                options.extension.strikethrough = true;
+                options.extension.tagfilter = true;
+                options.extension.table = true;
+                options.extension.autolink = true;
+                options.extension.tasklist = true;
+                // HTML goes to a restricted, inert text renderer, never a browser or WebView.
+                options.render.r#unsafe = true;
+                markdown = comrak::markdown_to_html(input, &options);
+                markdown.as_str()
+            } else {
+                input
+            };
+            let dom = Html::parse_document(html);
+            b.children(*dom.root_element(), &Ink::default(), 192);
+            b.flush();
+        }
+    }
+    b.blocks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_five_gfm_extensions() {
+        let blocks = parse(
+            "# Heading\n\n- [x] item\n- [ ] open\n\n~~two~~ https://example.org\n\n| A | B |\n|---|--:|\n| A\\|X | 42 |\n\n<script>alert(1)</script>\n",
+            Format::Markdown,
+        );
+        assert_eq!(blocks[0].heading, 1);
+        assert_eq!(blocks[0].anchors, ["heading"]);
+        assert_eq!(blocks[1].marker, "[x]");
+        assert_eq!(blocks[2].marker, "[ ]");
+        let Body::Text(spans) = &blocks[3].body else {
+            panic!()
+        };
+        assert!(spans.iter().any(|s| s.ink.strike && s.text == "two"));
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.ink.link.as_deref() == Some("https://example.org"))
+        );
+        let Body::Table(rows) = &blocks[4].body else {
+            panic!()
+        };
+        assert!(matches!(rows[1].cells[1].align, Align::End));
+        assert_eq!(rows[1].cells[0].spans[0].text, "A|X");
+        let Body::Text(spans) = &blocks[5].body else {
+            panic!()
+        };
+        assert!(spans[0].text.contains("<script>"));
+    }
+
+    #[test]
+    fn html_has_inert_tags_and_safe_links() {
+        let blocks = parse(
+            "<title>hidden</title><h2 id=x>Hello &amp; <em>world</em></h2><script>hidden</script><p><a href='javascript:alert(1)'>bad</a> <a href='#x'>good</a><br>next</p>",
+            Format::Html,
+        );
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].anchors, ["x"]);
+        let Body::Text(spans) = &blocks[0].body else {
+            panic!()
+        };
+        assert!(spans[1].ink.italic);
+        let Body::Text(spans) = &blocks[1].body else {
+            panic!()
+        };
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.text.starts_with("bad") && s.ink.link.is_none())
+        );
+        assert!(spans.iter().any(|s| s.ink.link.as_deref() == Some("#x")));
+        assert!(spans.iter().any(|s| s.text.contains("\nnext")));
+    }
+
+    #[test]
+    fn plain_is_literal_and_keeps_line_breaks() {
+        let blocks = parse("  # hello\r\n\r\n  <em>word</em>\r\n", Format::Plain);
+        let Body::Text(first) = &blocks[0].body else {
+            panic!()
+        };
+        let Body::Text(third) = &blocks[2].body else {
+            panic!()
+        };
+        assert_eq!(first[0].text, "  # hello");
+        assert_eq!(third[0].text, "  <em>word</em>");
+    }
+}
