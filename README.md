@@ -36,6 +36,7 @@ Drag to select text, double-click to select a word, and press `Ctrl-C` to copy. 
 [![Quidoc opening a Markdown file from Foot and returning to the same terminal tile on exit](docs/hyprland-demo.gif)](docs/hyprland-demo.mp4?raw=true)
 
 [Watch the MP4](docs/hyprland-demo.mp4?raw=true) (8 seconds, recorded on Hyprland).
+[Second Hyprland 0.41.2 capture with window animations disabled](docs/hyprland-demo-no-animations.mp4?raw=true) (8 seconds).
 
 Run `quidoc README.md` in the foreground from your terminal. With [Hyprland window swallowing](https://wiki.hypr.land/configuring/core/config-options/#misc) enabled, quidoc replaces the terminal tile while you read. Press `q` to close it and return to the same terminal. Quidoc's Wayland app ID is `quidoc`; the swallow regex matches the **terminal's** class, not quidoc's app ID. Run `hyprctl clients` to check the class if yours has a custom name.
 
