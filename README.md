@@ -2,7 +2,7 @@
 
 A small read-only window for reading terminal output in proportional type. Native Wayland and Windows. One process per document, no web engine, no daemon.
 
-> **Slop disclaimer:** This is AI-generated slop written at the account owner's request. It was visually tested under nested Weston on Linux. CI builds and tests the parser and software renderer on Linux and Windows; Windows display latency has not been measured. Read the code before trusting it.
+> **Slop disclaimer:** This is AI-generated slop written at the account owner's request. It was visually tested under nested Weston on Linux. CI builds both platforms, tests the parser and renderer, and includes native display smoke tests. Windows display latency has not been measured. Read the code before trusting it.
 
 ## Run
 
@@ -20,7 +20,7 @@ On Windows PowerShell:
 .\quidoc.exe -f plain .\output.txt
 ```
 
-If PowerShell pipes non-ASCII text, use PowerShell 7 or set `$OutputEncoding = [System.Text.UTF8Encoding]::new($false)` in Windows PowerShell 5.1. Files can be UTF-8 or BOM-marked UTF-16. Pipes are read through EOF so reference definitions at the end of Markdown still work. There is a 16 MiB input limit. With no argument and an interactive stdin, quidoc prints an error instead of silently waiting for input.
+If PowerShell pipes non-ASCII text, use PowerShell 7 or set `$OutputEncoding = [System.Text.UTF8Encoding]::new($false)` in Windows PowerShell 5.1. Files can be UTF-8 or BOM-marked UTF-16. Pipes are read through EOF so reference definitions at the end of Markdown still work. Above 384 KiB an initial text preview appears while the full document is parsed in the background. The preview cannot open links or load images. There is a 16 MiB input limit. With no argument and an interactive stdin, quidoc prints an error instead of silently waiting for input.
 
 `-f markdown` (default) uses GFM: CommonMark plus tables, task lists, bare autolinks, strikethrough, and HTML tag filtering, plus linked footnotes. `-f plain` preserves line breaks and indentation without interpreting markup. `-f html` renders primitive document HTML, including headings, lists, emphasis, tables, quotes, links and preformatted text. It's not a browser: no scripts, document CSS, embedded frames, form actions, or remote fetches. Links with `https:`, `http:`, or `mailto:` only open after a click. Image links are shown as alt text by default. `--local-images` reads local PNG/JPEG/GIF/WebP files within the document's directory (or current directory for stdin). `--web-images` (or `web_images = true` in the config) also allows HTTPS images, verified with the system trust store. This opt-in contacts the image server. No cookies or referrer are sent, and an HTTPS request may not redirect to HTTP. Both paths start after first text paint and fit the result into a reserved slot so the reading position doesn't jump. Animation is shown as a still. Code is monospaced with no syntax highlighting. Screen reader navigation is not implemented yet.
 
@@ -50,11 +50,11 @@ font_size = 18
 letter_spacing = 0.015
 ```
 
-Set `family` to the name inside the font files, not the basename. Use the platform's absolute paths or paths relative to the TOML file. Add `mono_family` if you want a different code font. Relative paths with forward slashes work on Windows. A custom variable font with no separate named instances may not supply every style through the current font matcher; static regular, bold, italic, and bold-italic faces are the safest choice. For scripts missing from the bundled fonts, add suitable files or set `system_font_fallback = true`. That system scan can cost startup time. Color, spacing, and direct font file settings use the same drawing path as the defaults.
+Set `family` to the name inside the font files, not the basename. Use the platform's absolute paths or paths relative to the TOML file. Add `mono_family` if you want a different code font. Relative paths with forward slashes work on Windows. A custom variable font with no separate named instances may not supply every style through the current font matcher; static regular, bold, italic, and bold-italic faces are the safest choice. If visible glyphs are missing from the loaded fonts, quidoc checks for installed fallback fonts after first paint. To show a known script immediately, provide suitable font files. `system_font_fallback = true` scans installed fonts before first paint, which can cost startup time. Color, spacing, and direct font file settings use the same drawing path as the defaults.
 
 ## Performance
 
-The goal is under 50 ms from spawn to text pixels, with 100 ms as the upper target for quick input. Quit between runs: there is no warm process. Winit creates the native window; softbuffer presents a CPU-rendered surface (Wayland SHM and Win32), Comrak parses Markdown, and cosmic-text shapes and rasterizes glyphs. The default font files are embedded; only the visible range is laid out at first, although input is read and parsed first. The operating system can still cache the binary and font files across runs.
+The goal is under 50 ms from spawn to text pixels, with 100 ms as the upper target for quick input. Quit between runs: there is no warm process. Winit creates the native window; softbuffer presents a CPU-rendered surface (Wayland SHM and Win32), Comrak parses Markdown, and cosmic-text shapes and rasterizes glyphs. The default font files are embedded; only the first part of the document is laid out initially. Very long paragraphs are shaped in chunks, which can change wrapping at chunk boundaries. The operating system can still cache the binary and font files across runs.
 
 See [bench/README.md](bench/README.md) for a reproducible pixel test and results. These are not hard real-time guarantees for a busy OS, a different compositor, an uncached machine boot, slow input, or arbitrarily large documents.
 

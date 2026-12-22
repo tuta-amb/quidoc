@@ -2,8 +2,8 @@
 # Windows: %APPDATA%\quidoc\config.toml
 # Override with --config FILE or QUIDOC_CONFIG.
 
-# Leave false for the fastest path. Enable to load installed fonts for wider
-# language coverage. This is an opt-in system scan, not needed for font_files.
+# Leave false to look up system fonts only after first paint, if glyphs are missing.
+# Enable to perform that scan before first paint. Not needed for font_files.
 system_font_fallback = false
 
 # Opt in to HTTPS image requests when the document contains remote images.
