@@ -280,14 +280,16 @@ impl Renderer {
                     5 => 1.04,
                     _ => 1.,
                 };
-                if block.heading > 0 && ix > 0 {
+                if block.heading > 0 && ix > 0 && !block.continued {
                     y += 3. * v.scale;
                 }
                 let pad = if block.code { 9. * v.scale } else { 0. };
+                let top_pad = if block.continued { 0. } else { pad };
+                let bottom_pad = if block.continues { 0. } else { pad };
                 let text = shaper.text(
                     spans,
                     x + pad,
-                    y + pad,
+                    y + top_pad,
                     (width - 2. * pad).max(1.),
                     if block.code { 0.90 } else { size },
                     Align::Start,
@@ -298,7 +300,7 @@ impl Renderer {
                             x,
                             y,
                             w: width,
-                            h: text.height + 2. * pad,
+                            h: text.height + top_pad + bottom_pad,
                         },
                         c.colors.code,
                     ));
@@ -328,9 +330,9 @@ impl Renderer {
                         Align::End,
                     ));
                 }
-                y += text.height + 2. * pad;
+                y += text.height + top_pad + bottom_pad;
                 region.texts.push(text);
-                let after = if self.format == Format::Plain {
+                let after = if self.format == Format::Plain || block.continues {
                     0.
                 } else if block.depth > 0 {
                     gap * 0.45

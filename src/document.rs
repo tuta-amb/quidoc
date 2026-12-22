@@ -62,6 +62,8 @@ pub struct Block {
     pub body: Body,
     pub heading: u8,
     pub code: bool,
+    pub continued: bool,
+    pub continues: bool,
     pub depth: u8,
     pub quote: u8,
     pub marker: String,
@@ -180,6 +182,8 @@ impl Builder {
             body,
             heading: self.heading,
             code,
+            continued: false,
+            continues: false,
             depth: self.depth,
             quote: self.quote,
             marker: std::mem::take(&mut self.marker),
@@ -504,6 +508,90 @@ impl Builder {
     }
 }
 
+/// Text shaping is eager within a bidi paragraph. Bound exceptional text blocks so
+/// a 50 KB paragraph or a pasted single-line log cannot delay the first viewport.
+/// Carry the same spans and styles forward without removing any source characters.
+fn chunk_long_blocks(blocks: Vec<Block>) -> Vec<Block> {
+    const BUDGET: usize = 4096;
+    let mut output = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        let Body::Text(spans) = &block.body else {
+            output.push(block);
+            continue;
+        };
+        if spans.iter().map(|s| s.text.len()).sum::<usize>() <= BUDGET {
+            output.push(block);
+            continue;
+        }
+        let text: String = spans.iter().map(|s| s.text.as_str()).collect();
+        let mut spans = spans.iter();
+        let mut next = spans.next();
+        let mut offset = 0;
+        let mut start = 0;
+        while start < text.len() {
+            let mut end = (start + BUDGET).min(text.len());
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            if end < text.len() {
+                let range = &text[start..end];
+                let cut = if block.code { range.rfind('\n') } else { None };
+                // Prefer a hard line for code, or a word boundary in the last quarter.
+                let cut = cut.filter(|&i| i > BUDGET / 2).map(|i| i + 1).or_else(|| {
+                    range
+                        .char_indices()
+                        .rev()
+                        .take_while(|&(i, _)| i >= BUDGET * 3 / 4)
+                        .find(|&(_, ch)| ch.is_whitespace())
+                        .map(|(i, c)| i + c.len_utf8())
+                });
+                if let Some(cut) = cut {
+                    end = start + cut;
+                }
+            }
+            let mut remaining = end - start;
+            let mut chunk = Vec::new();
+            while remaining > 0 {
+                let span = next.expect("span lengths sum to the document text length");
+                let bytes = (span.text.len() - offset).min(remaining);
+                if bytes > 0 {
+                    chunk.push(Span {
+                        text: span.text[offset..offset + bytes].into(),
+                        ink: span.ink.clone(),
+                    });
+                }
+                offset += bytes;
+                remaining -= bytes;
+                if offset == span.text.len() {
+                    next = spans.next();
+                    offset = 0;
+                }
+            }
+            output.push(Block {
+                body: Body::Text(chunk),
+                heading: block.heading,
+                code: block.code,
+                continued: start != 0,
+                continues: end != text.len(),
+                depth: block.depth,
+                quote: block.quote,
+                marker: if start == 0 {
+                    block.marker.clone()
+                } else {
+                    String::new()
+                },
+                anchors: if start == 0 {
+                    block.anchors.clone()
+                } else {
+                    Vec::new()
+                },
+            });
+            start = end;
+        }
+    }
+    output
+}
+
 pub fn parse(input: &str, format: Format, local_images: bool) -> Vec<Block> {
     let mut b = Builder {
         local_images,
@@ -545,7 +633,7 @@ pub fn parse(input: &str, format: Format, local_images: bool) -> Vec<Block> {
             b.flush();
         }
     }
-    b.blocks
+    chunk_long_blocks(b.blocks)
 }
 
 #[cfg(test)]
@@ -638,6 +726,25 @@ mod tests {
                 .iter()
                 .any(|span| span.ink.link.as_deref() == Some("#fnref-note"))
         );
+    }
+
+    #[test]
+    fn long_paragraphs_are_chunked_without_losing_unicode_or_style() {
+        let text = "ééé🙂".repeat(1200);
+        let markdown = format!("**{text}**");
+        let blocks = parse(&markdown, Format::Markdown, false);
+        assert!(blocks.len() > 1);
+        assert!(blocks[0].continues && !blocks[0].continued);
+        assert!(!blocks.last().unwrap().continues && blocks.last().unwrap().continued);
+        let mut reconstructed = String::new();
+        for block in blocks {
+            let Body::Text(spans) = block.body else {
+                panic!()
+            };
+            assert!(spans.iter().all(|span| span.ink.bold));
+            reconstructed.extend(spans.into_iter().map(|span| span.text));
+        }
+        assert_eq!(reconstructed, text);
     }
 
     #[test]
