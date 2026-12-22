@@ -1,16 +1,63 @@
 # quidoc
 
-A tiny document viewer for reading command output in proportional type. Native Wayland and Windows. No web engine or background daemon.
+A small read-only window for reading terminal output in proportional type. Native Wayland and Windows. One process per document, no web engine, no daemon.
 
-> **Slop disclaimer:** This is AI-generated slop written at the account owner's request. Read the code before trusting it. See the testing notes below for what has been verified.
+> **Slop disclaimer:** This is AI-generated slop written at the account owner's request. It was visually tested under nested Weston on Linux. CI builds and tests the parser and software renderer on Linux and Windows; Windows display latency has not been measured. Read the code before trusting it.
 
-```sh
+## Run
+
+```fish
 printf '# Heading\n\nText you can actually read.\n' | quidoc
 quidoc README.md
+ps aux | quidoc -f plain
+printf '<h1>Heading</h1><p>Some <em>HTML</em>.</p>\n' | quidoc -f html
 ```
 
-Build from source with `cargo build --release --locked` or install with `cargo install --path . --locked`. Windows uses the MSVC Rust toolchain and the Visual Studio C++ build tools. Linux requires a running Wayland compositor; no X11 fallback.
+On Windows PowerShell:
 
-## Design
+```powershell
+'# Heading' | .\quidoc.exe
+.\quidoc.exe -f plain .\output.txt
+```
 
-One process and one native window per invocation. The renderer shapes text with cosmic-text and writes directly to a software surface. Default fonts are embedded, avoiding system font enumeration on the normal startup path. The startup target is 50 ms, with 100 ms as the limit to test against, not a guarantee on every machine or slow pipe.
+If PowerShell pipes non-ASCII text, use PowerShell 7 or set `$OutputEncoding = [System.Text.UTF8Encoding]::new($false)` in Windows PowerShell 5.1. Files can be UTF-8 or BOM-marked UTF-16. Pipes are read through EOF so reference definitions at the end of Markdown still work. There is a 16 MiB input limit. With no argument and an interactive stdin, quidoc prints an error instead of silently waiting for input.
+
+`-f markdown` (default) uses GFM: CommonMark plus tables, task lists, bare autolinks, strikethrough, and HTML tag filtering. `-f plain` preserves line breaks and indentation without interpreting markup. `-f html` renders primitive document HTML, including headings, lists, emphasis, tables, quotes, links and preformatted text. It's not a browser: no scripts, document CSS, embedded frames, form actions, or remote fetches. Links with `https:`, `http:`, or `mailto:` only open after a click. Image links are shown as alt text by default. `--local-images` decodes supported local PNG/JPEG/GIF/WebP files after first paint, within the document's directory (or working directory for stdin); remote images remain click-to-open alt text. Local image display is limited to twelve images per invocation, and animation is shown as a still. Code is monospaced with no syntax highlighting. The window doesn't support text selection or screen reader navigation yet.
+
+Scroll with the wheel, arrows, `j`/`k`, `Space`/`Shift+Space`, `Page Up`/`Page Down`, or `Home`/`End`. `+` and `-` zoom, `0` resets, and `q` or `Escape` closes the window. Closing the window returns control to the shell; the process does not stay running.
+
+## Install
+
+- **Artifacts:** use a successful [CI run](https://github.com/tuta-amb/quidoc/actions) and download `quidoc-linux-x86_64` or `quidoc-windows-x86_64`. On Linux, `chmod +x quidoc` after extracting, then place it on `PATH`. The Linux artifact is built on Ubuntu 22.04. Use a native build if it's not compatible with your distribution.
+- **Source:** `cargo install --path . --locked` from a clone. Or run `cargo build --release --locked` and use `target/release/quidoc` (Linux) or `target\release\quidoc.exe` (Windows). A current stable Rust toolchain is required. Windows uses the MSVC Rust toolchain and Visual Studio C++ build tools. Linux requires an active Wayland session with the Wayland, cursor, and xkbcommon runtime libraries. It doesn't need a GUI toolkit or XWayland.
+
+## Style and custom fonts
+
+Copy [sample-config.toml](sample-config.toml) to `$XDG_CONFIG_HOME/quidoc/config.toml` (default: `~/.config/quidoc/config.toml`) or `%APPDATA%\quidoc\config.toml` on Windows. `--config FILE` and `QUIDOC_CONFIG` override the path. Sections and settings you omit keep their defaults. Colors take `#rrggbb`; lengths are logical pixels, `line_height` is a font-size multiplier, and `letter_spacing` is in em.
+
+For example, to use local copies of all four IBM Plex Sans faces:
+
+```toml
+[typography]
+family = "IBM Plex Sans"
+font_files = [
+  "fonts/IBMPlexSans-Regular.ttf",
+  "fonts/IBMPlexSans-Bold.ttf",
+  "fonts/IBMPlexSans-Italic.ttf",
+  "fonts/IBMPlexSans-BoldItalic.ttf",
+]
+font_size = 18
+letter_spacing = 0.015
+```
+
+Set `family` to the name inside the font files, not the basename. Use the platform's absolute paths or paths relative to the TOML file. Add `mono_family` if you want a different code font. Relative paths with forward slashes work on Windows. A custom variable font with no separate named instances may not supply every style through the current font matcher; static regular, bold, italic, and bold-italic faces are the safest choice. For scripts missing from the bundled fonts, add suitable files or set `system_font_fallback = true`. That system scan can cost startup time. Color, spacing, and direct font file settings use the same drawing path as the defaults.
+
+## Performance
+
+The goal is under 50 ms from spawn to text pixels, with 100 ms as the upper target for quick input. Quit between runs: there is no warm process. Winit creates the native window; softbuffer presents a CPU-rendered surface (Wayland SHM and Win32), Comrak parses Markdown, and cosmic-text shapes and rasterizes glyphs. The default font files are embedded; only the visible range is laid out at first, although input is read and parsed first. The operating system can still cache the binary and font files across runs.
+
+See [bench/README.md](bench/README.md) for a reproducible pixel test and results. These are not hard real-time guarantees for a busy OS, a different compositor, an uncached machine boot, slow input, or arbitrarily large documents.
+
+## License
+
+The application code is under [the Unlicense](LICENSE). The [bundled fonts](fonts/README.md) have their own SIL Open Font Licenses.

@@ -1,0 +1,32 @@
+# Linux: ~/.config/quidoc/config.toml, or $XDG_CONFIG_HOME/quidoc/config.toml
+# Windows: %APPDATA%\quidoc\config.toml
+# Override with --config FILE or QUIDOC_CONFIG.
+
+# Leave false for the fastest path. Enable to load installed fonts for wider
+# language coverage. This is an opt-in system scan, not needed for font_files.
+system_font_fallback = false
+
+[colors]
+background = "#f7f6f3"
+foreground = "#252522"
+muted = "#55534d"
+accent = "#0f52ba"
+border = "#c9c7c0"
+code = "#ebe9e3"
+
+[spacing]
+margin = 32.0
+paragraph_gap = 11.0
+line_height = 1.42
+measure = 720.0
+
+[typography]
+family = "Atkinson Hyperlegible Next"
+mono_family = "Atkinson Hyperlegible Mono"
+font_size = 18.0
+letter_spacing = 0.0    # Additional tracking in em. 0.02 = 2% of font size.
+font_files = []         # Paths to TTF/OTF/TTC faces, relative to this TOML or absolute.
+
+[window]
+width = 820
+height = 620
