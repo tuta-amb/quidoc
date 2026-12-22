@@ -131,6 +131,7 @@ pub struct Renderer {
     layout: Layout,
     view: View,
     scroll: f32,
+    following: bool,
     zoom: f32,
     images: HashMap<usize, image::RgbaImage>,
     requested_images: HashSet<usize>,
@@ -183,6 +184,7 @@ impl Renderer {
             layout: Layout::default(),
             view,
             scroll: 0.,
+            following: false,
             zoom: 1.,
             images: HashMap::new(),
             requested_images: HashSet::new(),
@@ -219,6 +221,44 @@ impl Renderer {
             ..Layout::default()
         };
         self.selection = None;
+    }
+
+    pub fn update_stream(&mut self, blocks: Vec<Block>) -> bool {
+        let prefix = self
+            .blocks
+            .iter()
+            .zip(&blocks)
+            .take_while(|(a, b)| a == b)
+            .count();
+        if prefix == self.blocks.len() && prefix == blocks.len() {
+            return false;
+        }
+        let l = &mut self.layout;
+        let keep = l.regions.partition_point(|r| r.block < prefix);
+        if let Some(first_changed) = l.regions.get(keep) {
+            l.y = first_changed.y;
+            l.block = first_changed.block;
+            l.row = 0;
+            l.regions.truncate(keep);
+        }
+        l.links.clear();
+        self.images.retain(|block, _| *block < prefix);
+        self.requested_images.retain(|block| *block < prefix);
+        if self
+            .selection
+            .is_some_and(|s| s.start.region >= keep || s.end.region >= keep)
+        {
+            self.selection = None;
+        }
+        self.blocks = Arc::new(blocks);
+        self.search.replace_document();
+        self.match_selection = None;
+        self.reveal_match = false;
+        true
+    }
+
+    pub fn follow_stream(&mut self, follow: bool) {
+        self.following = follow;
     }
 
     fn reset(&mut self) {
@@ -258,12 +298,16 @@ impl Renderer {
     }
 
     pub fn scroll_by(&mut self, delta: f32) {
+        if delta < 0. {
+            self.following = false;
+        }
         self.scroll = (self.scroll + delta).max(0.);
     }
     pub fn viewport(&self) -> f32 {
         self.view.height as f32
     }
     pub fn top(&mut self) {
+        self.following = false;
         self.scroll = 0.;
     }
     pub fn end(&mut self) {
@@ -428,6 +472,7 @@ impl Renderer {
     }
 
     pub fn anchor(&mut self, anchor: &str) {
+        self.following = false;
         if anchor.is_empty() {
             self.top();
             return;
@@ -657,9 +702,13 @@ impl Renderer {
         jobs
     }
 
-    pub fn image_ready(&mut self, block: usize, image: Option<image::RgbaImage>) {
+    pub fn image_ready(&mut self, block: usize, source: &str, image: Option<image::RgbaImage>) {
         self.pending_images = self.pending_images.saturating_sub(1);
-        if let Some(image) = image {
+        if let Some(image) = image
+            && self.blocks.get(block).is_some_and(
+                |b| matches!(&b.body, Body::Image { source: current, .. } if current == source),
+            )
+        {
             if self.images.len() >= 16 {
                 let current = self.layout.regions.partition_point(|r| r.end < self.scroll);
                 if let Some(near) = self.layout.regions.get(current).map(|r| r.block)
@@ -691,6 +740,7 @@ impl Renderer {
     }
 
     pub fn search_next(&mut self, reverse: bool) -> Option<PatternJob> {
+        self.following = false;
         let start = self
             .layout
             .regions
@@ -811,10 +861,21 @@ impl Renderer {
 
     pub fn draw(&mut self, pixels: &mut [u32]) -> bool {
         let v = self.view;
-        let bottom = self.scroll + v.height as f32;
-        self.layout_to(bottom);
-        let working = self.prepare_match();
-        if self.search.open {
+        let mut working = false;
+        if self.following {
+            let limit = Instant::now() + Duration::from_millis(6);
+            while self.layout_one() {
+                if Instant::now() >= limit {
+                    working = true;
+                    break;
+                }
+            }
+            self.scroll = self.maximum();
+        } else {
+            self.layout_to(self.scroll + v.height as f32);
+        }
+        working |= self.prepare_match();
+        if self.search.open && !self.following {
             self.layout_to(self.scroll + v.height as f32);
         }
         if self.layout.block == self.blocks.len() {
@@ -1366,6 +1427,74 @@ impl Frame<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streaming_keeps_layout_and_selection_before_a_changed_tail() {
+        let parse = |input| crate::document::parse(input, Format::Markdown, false, false);
+        let mut view = Renderer::new(
+            Config::default(),
+            Format::Markdown,
+            parse("# Start\n\nTitle\n"),
+        )
+        .unwrap();
+        view.resize(640, 200, 1.);
+        view.layout_to(f32::INFINITY);
+        let first = Position {
+            region: 0,
+            text: 0,
+            line: 0,
+            byte: 0,
+        };
+        view.select_between(first, Position { byte: 5, ..first });
+        let end = view.layout.regions[0].end;
+        assert!(view.update_stream(parse("# Start\n\nTitle\n===\n")));
+        assert_eq!(view.layout.regions.len(), 1);
+        assert_eq!(view.layout.regions[0].end, end);
+        assert_eq!(view.selected_text().as_deref(), Some("Start"));
+        assert_eq!(view.blocks[1].heading, 1);
+        assert!(!view.update_stream(parse("# Start\n\nTitle\n===\n")));
+    }
+
+    #[test]
+    fn follow_keeps_showing_new_output_until_user_scrolls_up() {
+        let parse = |input: &str| crate::document::parse(input, Format::Plain, false, false);
+        let doc = "A line of text\n".repeat(32);
+        let mut view = Renderer::new(Config::default(), Format::Plain, parse(&doc)).unwrap();
+        let mut pixels = vec![0; 500 * 200];
+        view.resize(500, 200, 1.);
+        view.follow_stream(true);
+        while view.draw(&mut pixels) {}
+        let before = view.scroll;
+        assert!(before > 0.);
+        view.update_stream(parse(&format!("{doc}Another line\n")));
+        while view.draw(&mut pixels) {}
+        assert!(view.scroll > before);
+        assert_eq!(view.scroll, view.maximum());
+        view.scroll_by(-50.);
+        let scrolled = view.scroll;
+        view.update_stream(parse(&format!("{doc}Another line\nYet another line\n")));
+        while view.draw(&mut pixels) {}
+        assert_eq!(view.scroll, scrolled);
+    }
+
+    #[test]
+    fn image_results_do_not_attach_to_a_changed_stream_slot() {
+        let parse = |input| crate::document::parse(input, Format::Markdown, true, false);
+        let mut view = Renderer::new(
+            Config::default(),
+            Format::Markdown,
+            parse("![one](one.png)"),
+        )
+        .unwrap();
+        view.resize(640, 200, 1.);
+        view.layout_to(f32::INFINITY);
+        assert_eq!(view.next_images(), [(0, "one.png".into())]);
+        view.update_stream(parse("![two](two.png)"));
+        view.layout_to(f32::INFINITY);
+        view.image_ready(0, "one.png", Some(image::RgbaImage::new(1, 1)));
+        assert!(view.images.is_empty());
+        assert_eq!(view.next_images(), [(0, "two.png".into())]);
+    }
 
     #[test]
     fn glyph_rows_preserve_mask_color_and_clipping() {

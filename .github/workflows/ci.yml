@@ -37,6 +37,9 @@ jobs:
           python3 bench/wayland.py --trials 1 --fixture gfm
           python3 bench/wayland.py --trials 1 --fixture gfm-report
           python3 bench/wayland.py --trials 1 --fixture local-image
+          python3 bench/wayland.py --trials 1 --stream --fixture gfm
+          python3 bench/wayland.py --trials 1 --stream --fixture html
+          python3 bench/wayland.py --trials 1 --stream --fixture plain
       - name: Check native Windows window and frame submission
         if: runner.os == 'Windows'
         run: python bench/native_smoke.py ${{ matrix.binary }}

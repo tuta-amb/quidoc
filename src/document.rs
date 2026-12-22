@@ -25,13 +25,13 @@ pub struct Ink {
     pub link: Option<Arc<str>>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Span {
     pub text: String,
     pub ink: Ink,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Align {
     #[default]
     Start,
@@ -39,7 +39,7 @@ pub enum Align {
     End,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct Cell {
     pub spans: Vec<Span>,
     pub align: Align,
@@ -48,13 +48,13 @@ pub struct Cell {
     pub column: usize,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct TableRow {
     pub cells: Vec<Cell>,
     pub header: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub enum Body {
     Text(Vec<Span>),
     Rule,
@@ -67,7 +67,7 @@ pub enum Body {
     Table(Vec<TableRow>),
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub struct Block {
     pub body: Body,
     pub heading: u8,

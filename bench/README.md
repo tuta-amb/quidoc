@@ -105,3 +105,49 @@ captures of the rich GFM sample, long paragraph, plain log, HTML report,
 and local image were pixel-identical. The stripped Linux binary grew
 about 7.6 KB. These timing results are not measurements on Hyprland,
 Windows, or a physical display.
+
+## Live stdin
+
+```sh
+python3 bench/wayland.py --stream --fixture gfm --trials 60 --warmup 6
+python3 bench/wayland.py --stream --fixture html --trials 60 --warmup 6
+python3 bench/wayland.py --stream --fixture plain --trials 60 --warmup 6
+python3 bench/wayland.py --stream --fixture gfm --stream-paragraphs 90000 --trials 24 --warmup 4
+```
+
+The harness puts the first bytes into a pipe before launch and leaves the
+writer open. Once first text is visible, it writes a second chunk and checks
+for different pixels, still without closing stdin. The Markdown fixture tests
+reflow: a later reference definition changes text already on screen into a
+link. The HTML fixture adds a link, and plain text adds a line. The previous
+build (`1c11574`) never produced first text in the two-second open-pipe check.
+
+These are release builds on an Ubuntu 22.04 x86-64 VM with Weston 9/Pixman.
+The timings include the compositor repaint and capture polling; this VM's
+absolute latencies are not directly comparable to the earlier runs above.
+
+| Open pipe | Samples | Launch → first text, median / p95 | Second write → changed pixels, median / p95 |
+|:--|--:|--:|--:|
+| Markdown | 60 | 45.8 / 55.3 ms | 19.7 / 21.2 ms |
+| HTML | 60 | 42.1 / 49.4 ms | 19.7 / 20.9 ms |
+| Plain text | 60 | 44.1 / 51.9 ms | 19.8 / 20.9 ms |
+| Markdown, ~90 KiB burst in second write | 24 | 46.3 / 55.9 ms | 19.9 / 49.4 ms |
+| Markdown, ~4 MiB burst in second write | 24 | 45.5 / 55.5 ms | 196.2 / 261.0 ms |
+
+The burst rows include writing the payload, reading it and reparsing it.
+Late Markdown reference definitions and incomplete HTML can change earlier
+blocks, so snapshots reparse the received document off the UI thread. Updates
+are coalesced, and unchanged blocks keep their shaped layout. Large rich-text
+bursts can take longer than typical small updates. Input stops at 16 MiB.
+
+For the non-streaming controls, `--binary /tmp/before --compare /tmp/after
+--trials 60 --warmup 6` interleaved both builds in the same Weston session
+per fixture. The paired delta compares successive baseline and candidate runs.
+
+| Control | Median before → after | p95 before → after | Median paired delta |
+|:--|--:|--:|--:|
+| Heading, named file | 43.4 → 44.0 ms | 52.9 → 52.5 ms | +0.52 ms |
+| GFM sample, pre-filled closed pipe | 47.9 → 45.6 ms | 57.6 → 55.3 ms | −1.01 ms |
+| 93 KB Markdown report, named file | 47.4 → 46.8 ms | 57.1 → 57.7 ms | −0.36 ms |
+| ~4 MiB Markdown preview, named file | 51.2 → 50.3 ms | 60.1 → 60.5 ms | +0.05 ms |
+| ~4 MiB Markdown preview, regular file redirected to stdin | 50.9 → 53.4 ms | 60.3 → 62.3 ms | +1.34 ms |

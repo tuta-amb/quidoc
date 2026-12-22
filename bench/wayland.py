@@ -25,6 +25,7 @@ from pathlib import Path
 
 WIDTH, HEIGHT = 1000, 740
 INK = (9, 59, 160)
+ACCENT = (193, 40, 114)
 README = Path(__file__).resolve().parents[1] / "README.md"
 MARKDOWN = b"# Heading\n"
 LONG = b"""# Quidoc
@@ -68,6 +69,15 @@ FIXTURES = {
     "html-report": ("html", b"<h1>Heading</h1>" + b"<p>HTML with <strong>bold</strong> text.</p>" * 2000),
     "readme": ("markdown", README.read_bytes()),
     "local-image": ("markdown", b"# Local image\n\n![color sample](sample.png)\n"),
+}
+
+
+# The second write turns an earlier reference into an accent-colored link
+# (Markdown), completes an HTML link, or adds a line below the sampled first.
+STREAM_FIXTURES = {
+    "gfm": (b"[Stream reference][link]\n\n", b"[link]: https://example.org\n", ACCENT, 15),
+    "html": (b"<p>Streaming HTML</p>", b'<p><a href="https://example.org">Appended link</a></p>', ACCENT, 15),
+    "plain": (b"Streaming plain text\n", b"Appended line\n", INK, 53),
 }
 
 
@@ -116,9 +126,9 @@ class Screen:
             raise RuntimeError("cannot connect to the capture display")
         self.root = self.x.XDefaultRootWindow(self.display)
 
-    def text_pixels(self, ink_rgb, height):
+    def text_pixels(self, ink_rgb, height, y=15):
         # The first heading starts around (140, 32), not in any window decorations.
-        image = self.x.XGetImage(self.display, self.root, 112, 15, 780, height, 0xffffffff, 2)
+        image = self.x.XGetImage(self.display, self.root, 112, y, 780, height, 0xffffffff, 2)
         if not image:
             raise RuntimeError("could not sample the compositor")
         try:
@@ -182,10 +192,16 @@ def main():
     parser.add_argument("--font", type=Path, action="append", default=[])
     parser.add_argument("--file-input", action="store_true", help="pass a named document instead of redirecting stdin")
     parser.add_argument("--snapshot", type=Path, help="save a screenshot of the first detected document frame")
+    parser.add_argument("--stream", action="store_true", help="time first text and a second write with stdin still open")
+    parser.add_argument("--stream-paragraphs", type=int, default=0, help="prepend this many paragraphs to the second GFM stream write")
     parser.add_argument("--evict-binary", action="store_true", help="advise the kernel to evict this executable only before each trial")
     args = parser.parse_args()
     if args.trials < 1 or args.warmup < 0 or bool(args.custom_family) != bool(args.font):
         parser.error("use positive --trials and nonnegative --warmup; --custom-family and --font must be used together")
+    if args.stream and (args.fixture not in STREAM_FIXTURES or args.file_input or args.profile):
+        parser.error("--stream needs --fixture gfm, html, or plain, without --file-input or --profile")
+    if args.stream_paragraphs < 0 or (args.stream_paragraphs and (not args.stream or args.fixture != "gfm")):
+        parser.error("--stream-paragraphs needs --stream --fixture gfm and a nonnegative count")
     env = os.environ.copy()
     binaries = [args.binary.resolve()]
     if args.compare:
@@ -217,6 +233,8 @@ def main():
                         lines = ['[colors]', 'foreground = "#093ba0"']
                         if args.custom_family:
                             lines.extend(["[typography]", f"family = {json.dumps(args.custom_family, ensure_ascii=False)}", f"font_files = {json.dumps([str(p.resolve()) for p in args.font], ensure_ascii=False)}"])
+                        if args.stream:
+                            lines.append('accent = "#c12872"')
                         config.write_text("\n".join(lines) + "\n", encoding="utf-8")
                         fmt, payload = FIXTURES[args.fixture]
                         capture_ink, capture_height = INK, 85
@@ -231,13 +249,18 @@ def main():
 
                         elapsed = [[] for _ in binaries]
                         profiles = [[] for _ in binaries]
+                        appended = [[] for _ in binaries]
                         order = [(i >= args.warmup, k)
                                  for i in range(args.warmup + args.trials)
                                  for k in (range(len(binaries)) if i % 2 == 0 else reversed(range(len(binaries))))]
+                        if args.stream:
+                            first, second, second_ink, second_y = STREAM_FIXTURES[args.fixture]
+                            second = b"A short paragraph about some command output.\n\n" * args.stream_paragraphs + second
                         for record, k in order:
                             executable = binaries[k]
                             deadline = time.monotonic() + 2
-                            while screen.text_pixels(capture_ink, capture_height):
+                            while (screen.text_pixels(capture_ink, capture_height)
+                                   or (args.stream and screen.text_pixels(second_ink, 75, second_y))):
                                 if time.monotonic() > deadline:
                                     raise RuntimeError("previous window still visible; result would be invalid")
                                 time.sleep(0.002)
@@ -246,11 +269,17 @@ def main():
                                     os.posix_fadvise(descriptor.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
                             # Small fixtures use a pre-filled pipe. Larger payloads
                             # use a file redirected to stdin to avoid producer timing.
-                            if args.file_input:
+                            writer = None
+                            if args.stream:
+                                read_fd, write_fd = os.pipe()
+                                writer = os.fdopen(write_fd, "wb", buffering=0)
+                                writer.write(first)
+                                source = os.fdopen(read_fd, "rb")
+                            elif args.file_input:
                                 source = open(os.devnull, "rb")
                             elif len(payload) <= 4096:
-                                reader, writer = os.pipe()
-                                with os.fdopen(writer, "wb") as output:
+                                reader, write_fd = os.pipe()
+                                with os.fdopen(write_fd, "wb") as output:
                                     output.write(payload)
                                 source = os.fdopen(reader, "rb")
                             else:
@@ -265,6 +294,17 @@ def main():
                                         if screen.text_pixels(capture_ink, capture_height):
                                             if record:
                                                 elapsed[k].append((time.perf_counter_ns() - t0) / 1e6)
+                                            if writer:
+                                                if screen.text_pixels(second_ink, 75, second_y):
+                                                    raise RuntimeError("second stream state is already visible")
+                                                t1 = time.perf_counter_ns()
+                                                writer.write(second)
+                                                while not screen.text_pixels(second_ink, 75, second_y):
+                                                    if proc.poll() is not None or time.perf_counter_ns() - t1 > 2_000_000_000:
+                                                        raise RuntimeError("append did not paint with stdin open")
+                                                    time.sleep(0.001)
+                                                if record:
+                                                    appended[k].append((time.perf_counter_ns() - t1) / 1e6)
                                             if record and k == 0 and len(elapsed[0]) == 1 and args.snapshot:
                                                 from PIL import ImageGrab
                                                 ImageGrab.grab(bbox=(0, 0, WIDTH, HEIGHT), xdisplay=display).save(args.snapshot)
@@ -274,6 +314,8 @@ def main():
                                         time.sleep(0.001)
                                 finally:
                                     stop(proc)
+                                    if writer:
+                                        writer.close()
                                 if args.profile and record:
                                     stderr.seek(0)
                                     marks = {}
@@ -297,6 +339,10 @@ def main():
                                            if end in m and (start is None or start in m)]
                                 if samples:
                                     print(f"  {start or 'main'} → {end}: median {statistics.median(samples):.3f} ms (n={len(samples)})")
+                        if args.stream:
+                            for executable, samples in zip(binaries, appended):
+                                p95 = sorted(samples)[math.ceil(len(samples) * 0.95) - 1]
+                                print(f"{args.fixture} append ({executable.name}): n={len(samples)}, median={statistics.median(samples):.1f} ms, p95={p95:.1f} ms, max={max(samples):.1f} ms")
                         if args.compare:
                             deltas = [b - a for a, b in zip(*elapsed)]
                             print(f"median paired delta (compare - binary): {statistics.median(deltas):+.2f} ms")

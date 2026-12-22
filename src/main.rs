@@ -5,6 +5,7 @@ mod media;
 mod profile;
 mod render;
 mod search;
+mod stream;
 
 use config::Config;
 use document::Format;
@@ -19,7 +20,7 @@ use std::{
     path::PathBuf,
     process::ExitCode,
     rc::Rc,
-    sync::{Arc, mpsc},
+    sync::{Arc, Mutex, mpsc},
     thread::JoinHandle,
     time::{Duration, Instant},
 };
@@ -33,8 +34,8 @@ use winit::{
 };
 
 const HELP: &str = "Usage: quidoc [-f markdown|plain|html] [--config FILE] [--no-local-images] [--web-images] [FILE|-]\n\
-Reads a UTF-8 file or piped stdin. Markdown (GFM) is the default.\n\
-Scroll using wheel, arrows, j/k, Space, Page Up/Down, or Home/End.\n\
+Reads a file or streams piped stdin. Markdown (GFM) is the default.\n\
+Scroll using wheel, arrows, j/k, Space, Page Up/Down, or Home/End. End follows a live stream.\n\
 Find text with Ctrl-F or /, then Enter / Shift-Enter. Ctrl-R toggles regex in Find.\n\
 Use +, -, or 0 to zoom, and q or Escape to close.";
 const MAX_INPUT: u64 = 16 * 1024 * 1024;
@@ -133,9 +134,6 @@ fn read_input(args: &Args) -> Result<(String, String), String> {
                 .to_string_lossy()
         )
     } else {
-        if args.path.is_none() && io::stdin().is_terminal() {
-            return Err("pipe text into quidoc or pass a file; see --help".into());
-        }
         io::stdin()
             .lock()
             .take(MAX_INPUT + 1)
@@ -170,7 +168,8 @@ fn decode_input(mut bytes: Vec<u8>) -> String {
 }
 
 enum AppEvent {
-    Image(usize, Option<image::RgbaImage>),
+    Image(usize, String, Option<image::RgbaImage>),
+    Stream,
     Document(Vec<document::Block>),
     Fallback(cosmic_text::fontdb::Database, String),
     Pattern(search::PatternResult),
@@ -201,6 +200,10 @@ struct Viewer {
     initial_document: Option<JoinHandle<Vec<document::Block>>>,
     full_document: Option<(String, Format, bool, bool)>,
     loading: bool,
+    stream_update: Option<Arc<Mutex<Option<stream::Update>>>>,
+    stream_live: bool,
+    stream_waiting: bool,
+    stream_changed: bool,
     search_worker: Option<mpsc::Sender<search::PatternJob>>,
     last_click: Option<(Instant, (f32, f32))>,
 }
@@ -216,6 +219,43 @@ impl Viewer {
                 let _ = proxy.send_event(AppEvent::Document(blocks));
             });
         }
+    }
+
+    fn apply_stream_update(&mut self) -> bool {
+        let Some(update) = self
+            .stream_update
+            .as_ref()
+            .and_then(|slot| slot.lock().unwrap().take())
+        else {
+            return false;
+        };
+        if let Some(blocks) = update.blocks {
+            self.stream_waiting = blocks.is_empty();
+            if self.renderer.update_stream(blocks) {
+                self.stream_changed = true;
+                self.pointer_down = None;
+                self.last_click = None;
+            }
+        }
+        if let Some(end) = update.end {
+            self.stream_live = false;
+            self.stream_waiting = false;
+            let notice = match end {
+                stream::End::Eof => None,
+                stream::End::Limit => {
+                    Some("stdin exceeds the 16 MiB limit; showing the first 16 MiB".into())
+                }
+                stream::End::ReadError(error) => Some(format!("stdin: {error}")),
+            };
+            if let Some(notice) = notice {
+                eprintln!("quidoc: {notice}");
+                self.title.push_str(" (stdin stopped)");
+                if let Some(window) = &self.window {
+                    window.set_title(&self.title);
+                }
+            }
+        }
+        true
     }
 
     fn queue_pattern(&mut self, job: search::PatternJob) {
@@ -251,7 +291,10 @@ impl Viewer {
                             Some(client) => media::load_web(client, &source),
                             None => root.as_deref().and_then(|root| media::load(root, &source)),
                         };
-                        if proxy.send_event(AppEvent::Image(block, image)).is_err() {
+                        if proxy
+                            .send_event(AppEvent::Image(block, source, image))
+                            .is_err()
+                        {
                             break;
                         }
                     }
@@ -266,8 +309,12 @@ impl Viewer {
 impl ApplicationHandler<AppEvent> for Viewer {
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: AppEvent) {
         match event {
+            AppEvent::Stream if !self.apply_stream_update() => return,
+            AppEvent::Stream => {}
             AppEvent::Pattern(result) => self.renderer.pattern_ready(result),
-            AppEvent::Image(block, image) => self.renderer.image_ready(block, image),
+            AppEvent::Image(block, source, image) => {
+                self.renderer.image_ready(block, &source, image)
+            }
             AppEvent::Fallback(db, locale) => {
                 self.renderer.fallback_ready(db, locale);
                 self.pointer_down = None;
@@ -291,6 +338,7 @@ impl ApplicationHandler<AppEvent> for Viewer {
         if self.window.is_some() {
             return;
         }
+        self.apply_stream_update();
         let title = if self.loading {
             format!("{} (loading document)", self.title)
         } else {
@@ -342,6 +390,7 @@ impl ApplicationHandler<AppEvent> for Viewer {
             }
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => true,
             WindowEvent::RedrawRequested => {
+                self.apply_stream_update();
                 let size = window.inner_size();
                 let (Some(width), Some(height)) =
                     (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
@@ -355,11 +404,11 @@ impl ApplicationHandler<AppEvent> for Viewer {
                 let result = (|| {
                     surface.resize(width, height)?;
                     let mut buffer = surface.buffer_mut()?;
-                    if !self.first_frame {
+                    if !self.first_frame && !self.stream_waiting {
                         profile::mark("draw_start");
                     }
                     working = self.renderer.draw(&mut buffer);
-                    if !self.first_frame {
+                    if !self.first_frame && !self.stream_waiting {
                         profile::mark("draw_end");
                     }
                     window.pre_present_notify();
@@ -369,12 +418,17 @@ impl ApplicationHandler<AppEvent> for Viewer {
                     self.error = Some(format!("could not present the document: {error}"));
                     event_loop.exit();
                 } else {
-                    if !self.first_frame {
+                    if !self.first_frame && !self.stream_waiting {
                         self.first_frame = true;
                         profile::mark("present");
                         if env::var_os("QUIDOC_TRACE").is_some() {
                             eprintln!("quidoc: submitted first document frame");
                         }
+                        self.stream_changed = false;
+                    } else if std::mem::take(&mut self.stream_changed)
+                        && env::var_os("QUIDOC_TRACE").is_some()
+                    {
+                        eprintln!("quidoc: submitted stream update");
                     }
                     if working {
                         window.request_redraw();
@@ -600,7 +654,11 @@ impl ApplicationHandler<AppEvent> for Viewer {
                         true
                     }
                     Key::Named(NamedKey::End) => {
-                        self.renderer.end();
+                        if self.stream_live {
+                            self.renderer.follow_stream(true);
+                        } else {
+                            self.renderer.end();
+                        }
                         true
                     }
                     Key::Character("+" | "=") => {
@@ -639,7 +697,16 @@ fn run() -> Result<(), String> {
         Action::Show(args) => args,
     };
     profile::mark("cli");
-    let (input, title) = read_input(&args)?;
+    let stdin = args.path.as_deref().is_none_or(|p| p.as_os_str() == "-");
+    if args.path.is_none() && io::stdin().is_terminal() {
+        return Err("pipe text into quidoc or pass a file; see --help".into());
+    }
+    let streaming = stdin && !stream::stdin_is_file();
+    let (input, title) = if streaming {
+        (String::new(), "quidoc".into())
+    } else {
+        read_input(&args)?
+    };
     profile::mark("input");
     let config = Config::load(args.config.as_deref())?;
     profile::mark("config");
@@ -659,7 +726,9 @@ fn run() -> Result<(), String> {
     let web = args.web_images || config.web_images;
     let local = image_root.is_some();
     let mut initial_document = None;
-    let (blocks, full_document) = if input.len() >= PREVIEW_FROM {
+    let (blocks, full_document) = if streaming {
+        (Vec::new(), None)
+    } else if input.len() >= PREVIEW_FROM {
         let mut end = 8192;
         while !input.is_char_boundary(end) {
             end -= 1;
@@ -693,6 +762,25 @@ fn run() -> Result<(), String> {
         .build()
         .map_err(|e| format!("could not initialize the display: {e}"))?;
     profile::mark("event_loop");
+    let proxy = event_loop.create_proxy();
+    let stream_update = streaming.then(|| {
+        let slot = Arc::new(Mutex::new(None::<stream::Update>));
+        let pending = slot.clone();
+        let proxy = proxy.clone();
+        stream::start(args.format, local, web, move |mut update| {
+            let mut slot = pending.lock().unwrap();
+            let wake = slot.is_none();
+            if update.blocks.is_none()
+                && let Some(previous) = slot.as_mut()
+            {
+                update.blocks = previous.blocks.take();
+            }
+            *slot = Some(update);
+            drop(slot);
+            !wake || proxy.send_event(AppEvent::Stream).is_ok()
+        });
+        slot
+    });
     let mut app = Viewer {
         title,
         window: None,
@@ -703,11 +791,15 @@ fn run() -> Result<(), String> {
         first_frame: false,
         image_root,
         image_workers: [None, None],
-        proxy: event_loop.create_proxy(),
+        proxy,
         cursor: None,
         modifiers: ModifiersState::empty(),
         pointer_down: None,
         loading: full_document.is_some(),
+        stream_update,
+        stream_live: streaming,
+        stream_waiting: streaming,
+        stream_changed: false,
         initial_document,
         full_document,
         last_click: None,
