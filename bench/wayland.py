@@ -58,6 +58,9 @@ FIXTURES = {
     "gfm": ("markdown", LONG),
     "plain": ("plain", b"Heading\n\n  Readable indented command output.\n"),
     "html": ("html", b"<h1>Heading</h1><p>Plain <strong>HTML</strong> via stdin.</p>"),
+    "gfm-report": ("markdown", LONG + (b"A short paragraph about some command output.\n\n" * 2000)),
+    "gfm-long-paragraph": ("markdown", MARKDOWN + b"\n" + b"word " * 10000 + b"\n"),
+    "plain-log": ("plain", b"Heading\n" + b"Many lines of command output to read.\n" * 2000),
     "local-image": ("markdown", b"# Local image\n\n![color sample](sample.png)\n"),
 }
 
@@ -211,11 +214,18 @@ def main():
                             if args.evict_binary:
                                 with executable.open("rb") as descriptor:
                                     os.posix_fadvise(descriptor.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
-                            # Pre-fill the pipe: this tests process start, not how fast another process generates the text.
-                            reader, writer = os.pipe()
-                            with os.fdopen(writer, "wb") as output:
-                                output.write(payload)
-                            with os.fdopen(reader, "rb") as source:
+                            # Small fixtures use a pre-filled pipe. Larger payloads
+                            # use a file redirected to stdin to avoid producer timing.
+                            if len(payload) <= 4096:
+                                reader, writer = os.pipe()
+                                with os.fdopen(writer, "wb") as output:
+                                    output.write(payload)
+                                source = os.fdopen(reader, "rb")
+                            else:
+                                source = tempfile.TemporaryFile(dir=temporary)
+                                source.write(payload)
+                                source.seek(0)
+                            with source:
                                 t0 = time.perf_counter_ns()
                                 proc = subprocess.Popen([executable, "--config", config, "-f", fmt, *flags], env=env, stdin=source, cwd=temporary)
                                 try:
