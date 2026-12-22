@@ -1,4 +1,4 @@
-//! Opt-in local image decoding, never network access.
+//! Opt-in image loading and bounded decoding.
 
 use image::{ImageReader, Limits, RgbaImage};
 use std::{
@@ -25,6 +25,60 @@ pub fn local_relative(source: &str) -> Option<PathBuf> {
         return None;
     }
     Some(path.to_path_buf())
+}
+
+pub fn web_url(source: &str) -> bool {
+    let Some((scheme, rest)) = source.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("https")
+        || source.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    !host.is_empty() && !host.contains(['@', '\\'])
+}
+
+pub fn web_client() -> ureq::Agent {
+    use std::time::Duration;
+    use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+    ureq::Agent::config_builder()
+        .https_only(true)
+        .max_redirects(3)
+        .timeout_global(Some(Duration::from_secs(6)))
+        .max_response_header_size(24 * 1024)
+        .user_agent("quidoc/0.1")
+        .tls_config(
+            TlsConfig::builder()
+                .provider(TlsProvider::Rustls)
+                .root_certs(RootCerts::PlatformVerifier)
+                .build(),
+        )
+        .build()
+        .into()
+}
+
+pub fn load_web(client: &ureq::Agent, source: &str) -> Option<RgbaImage> {
+    if !web_url(source) {
+        return None;
+    }
+    let mut response = client
+        .get(source)
+        .header("Accept", "image/png,image/jpeg,image/gif,image/webp")
+        .call()
+        .ok()?;
+    let mut bytes = Vec::new();
+    response
+        .body_mut()
+        .as_reader()
+        .take(MAX_FILE + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_FILE {
+        return None;
+    }
+    decode(Cursor::new(bytes))
 }
 
 pub fn load(root: &Path, source: &str) -> Option<RgbaImage> {
@@ -85,5 +139,12 @@ mod tests {
             local_relative("images/a%20b.png?size=1"),
             Some(PathBuf::from("images").join("a b.png"))
         );
+    }
+    #[test]
+    fn only_credential_free_https_image_urls() {
+        assert!(web_url("HTTPS://example.org/pic.png"));
+        assert!(!web_url("http://example.org/pic.png"));
+        assert!(!web_url("https://a:b@example.org/pic.png"));
+        assert!(!web_url("https:///foo.png"));
     }
 }

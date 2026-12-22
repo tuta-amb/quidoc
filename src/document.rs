@@ -53,7 +53,11 @@ pub struct TableRow {
 pub enum Body {
     Text(Vec<Span>),
     Rule,
-    Image { source: String, alt: String },
+    Image {
+        source: String,
+        alt: String,
+        ratio: Option<f32>,
+    },
     Table(Vec<TableRow>),
 }
 
@@ -123,6 +127,7 @@ struct Builder {
     anchors: Vec<String>,
     used_anchors: HashSet<String>,
     local_images: bool,
+    web_images: bool,
 }
 
 type Dom<'a> = NodeRef<'a, Node>;
@@ -379,12 +384,25 @@ impl Builder {
                     .filter(|s| !s.is_empty())
                     .unwrap_or("Image");
                 let source = element.attr("src").unwrap_or("");
-                if self.local_images && crate::media::local_relative(source).is_some() {
+                if (self.local_images && crate::media::local_relative(source).is_some())
+                    || (self.web_images && crate::media::web_url(source))
+                {
                     self.flush();
                     self.emit(
                         Body::Image {
                             source: source.to_owned(),
                             alt: alt.to_owned(),
+                            ratio: element
+                                .attr("width")
+                                .and_then(|value| value.parse::<u32>().ok())
+                                .filter(|&n| n > 0)
+                                .zip(
+                                    element
+                                        .attr("height")
+                                        .and_then(|value| value.parse::<u32>().ok())
+                                        .filter(|&n| n > 0),
+                                )
+                                .map(|(w, h)| w as f32 / h as f32),
                         },
                         false,
                     );
@@ -592,9 +610,10 @@ fn chunk_long_blocks(blocks: Vec<Block>) -> Vec<Block> {
     output
 }
 
-pub fn parse(input: &str, format: Format, local_images: bool) -> Vec<Block> {
+pub fn parse(input: &str, format: Format, local_images: bool, web_images: bool) -> Vec<Block> {
     let mut b = Builder {
         local_images,
+        web_images,
         ..Builder::default()
     };
     match format {
@@ -646,6 +665,7 @@ mod tests {
             "# Heading\n\n- [x] item\n- [ ] open\n\n~~two~~ https://example.org\n\n| A | B |\n|---|--:|\n| A\\|X | 42 |\n\n<script>alert(1)</script>\n",
             Format::Markdown,
             false,
+            false,
         );
         assert_eq!(blocks[0].heading, 1);
         assert_eq!(blocks[0].anchors, ["heading"]);
@@ -677,6 +697,7 @@ mod tests {
             "<title>hidden</title><h2 id=x>Hello &amp; <em>world</em></h2><script>hidden</script><p><a href='javascript:alert(1)'>bad</a> <a href='#x'>good</a><br>next</p>",
             Format::Html,
             false,
+            false,
         );
         assert_eq!(blocks.len(), 2);
         assert_eq!(blocks[0].anchors, ["x"]);
@@ -706,6 +727,7 @@ mod tests {
             "Reference.[^note]\n\n[^note]: Definition.",
             Format::Markdown,
             false,
+            false,
         );
         assert!(blocks[0].anchors.contains(&"fnref-note".into()));
         let Body::Text(reference) = &blocks[0].body else {
@@ -732,7 +754,7 @@ mod tests {
     fn long_paragraphs_are_chunked_without_losing_unicode_or_style() {
         let text = "ééé🙂".repeat(1200);
         let markdown = format!("**{text}**");
-        let blocks = parse(&markdown, Format::Markdown, false);
+        let blocks = parse(&markdown, Format::Markdown, false, false);
         assert!(blocks.len() > 1);
         assert!(blocks[0].continues && !blocks[0].continued);
         assert!(!blocks.last().unwrap().continues && blocks.last().unwrap().continued);
@@ -749,7 +771,12 @@ mod tests {
 
     #[test]
     fn plain_is_literal_and_keeps_line_breaks() {
-        let blocks = parse("  # hello\r\n\r\n  <em>word</em>\r\n", Format::Plain, false);
+        let blocks = parse(
+            "  # hello\r\n\r\n  <em>word</em>\r\n",
+            Format::Plain,
+            false,
+            false,
+        );
         let Body::Text(first) = &blocks[0].body else {
             panic!()
         };

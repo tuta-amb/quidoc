@@ -16,6 +16,7 @@ pub struct Config {
     pub typography: Typography,
     pub window: WindowSize,
     pub system_font_fallback: bool,
+    pub web_images: bool,
 }
 
 #[derive(Clone, Copy, Debug)]

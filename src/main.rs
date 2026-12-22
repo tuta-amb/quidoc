@@ -27,7 +27,7 @@ use winit::{
     window::{CursorIcon, Window, WindowId},
 };
 
-const HELP: &str = "Usage: quidoc [-f markdown|plain|html] [--config FILE] [--local-images] [FILE|-]\n\
+const HELP: &str = "Usage: quidoc [-f markdown|plain|html] [--config FILE] [--local-images] [--web-images] [FILE|-]\n\
 Reads a UTF-8 file or piped stdin. Markdown (GFM) is the default.\n\
 Scroll using wheel, arrows, j/k, Space, Page Up/Down, or Home/End.\n\
 Use +, -, or 0 to zoom, and q or Escape to close.";
@@ -39,6 +39,7 @@ struct Args {
     path: Option<PathBuf>,
     config: Option<PathBuf>,
     local_images: bool,
+    web_images: bool,
 }
 
 enum Action {
@@ -62,6 +63,10 @@ fn cli(args: impl IntoIterator<Item = OsString>) -> Result<Action, String> {
             }
             if arg == "--version" || arg == "-V" {
                 return Ok(Action::Version);
+            }
+            if arg == "--web-images" {
+                result.web_images = true;
+                continue;
             }
             if arg == "--local-images" {
                 result.local_images = true;
@@ -150,7 +155,9 @@ fn read_input(args: &Args) -> Result<(String, String), String> {
     Ok((input, title))
 }
 
-type MediaEvent = (usize, image::RgbaImage);
+enum AppEvent {
+    Image(usize, Option<image::RgbaImage>),
+}
 
 struct Viewer {
     title: String,
@@ -161,45 +168,44 @@ struct Viewer {
     error: Option<String>,
     first_frame: bool,
     image_root: Option<PathBuf>,
-    image_worker: Option<mpsc::Sender<(usize, String)>>,
-    proxy: EventLoopProxy<MediaEvent>,
+    image_workers: [Option<mpsc::Sender<(usize, String)>>; 2],
+    proxy: EventLoopProxy<AppEvent>,
     cursor: Option<(f32, f32)>,
     modifiers: ModifiersState,
 }
 
 impl Viewer {
     fn queue_images(&mut self) {
-        let Some(root) = &self.image_root else {
-            return;
-        };
-        let jobs = self.renderer.next_images();
-        if jobs.is_empty() {
-            return;
-        }
-        let queue = self.image_worker.get_or_insert_with(|| {
-            let (send, receive) = mpsc::channel::<(usize, String)>();
-            let root = root.clone();
-            let proxy = self.proxy.clone();
-            std::thread::spawn(move || {
-                while let Ok((block, source)) = receive.recv() {
-                    if let Some(image) = media::load(&root, &source)
-                        && proxy.send_event((block, image)).is_err()
-                    {
-                        break;
+        for (block, source) in self.renderer.next_images() {
+            let web = media::web_url(&source);
+            let queue = self.image_workers[usize::from(web)].get_or_insert_with(|| {
+                let (send, receive) = mpsc::channel::<(usize, String)>();
+                let root = self.image_root.clone();
+                let proxy = self.proxy.clone();
+                std::thread::spawn(move || {
+                    let client = web.then(media::web_client);
+                    while let Ok((block, source)) = receive.recv() {
+                        let image = match &client {
+                            Some(client) => media::load_web(client, &source),
+                            None => root.as_deref().and_then(|root| media::load(root, &source)),
+                        };
+                        if proxy.send_event(AppEvent::Image(block, image)).is_err() {
+                            break;
+                        }
                     }
-                }
+                });
+                send
             });
-            send
-        });
-        for job in jobs {
-            let _ = queue.send(job);
+            let _ = queue.send((block, source));
         }
     }
 }
 
-impl ApplicationHandler<MediaEvent> for Viewer {
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, (block, image): MediaEvent) {
-        self.renderer.image_ready(block, image);
+impl ApplicationHandler<AppEvent> for Viewer {
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: AppEvent) {
+        match event {
+            AppEvent::Image(block, image) => self.renderer.image_ready(block, image),
+        }
         if let Some(window) = &self.window {
             window.request_redraw();
         }
@@ -430,10 +436,15 @@ fn run() -> Result<(), String> {
     } else {
         None
     };
-    let blocks = document::parse(&input, args.format, image_root.is_some());
+    let blocks = document::parse(
+        &input,
+        args.format,
+        image_root.is_some(),
+        args.web_images || config.web_images,
+    );
     drop(input);
     let renderer = Renderer::new(config, args.format, blocks)?;
-    let event_loop = EventLoop::<MediaEvent>::with_user_event()
+    let event_loop = EventLoop::<AppEvent>::with_user_event()
         .build()
         .map_err(|e| format!("could not initialize the display: {e}"))?;
     let mut app = Viewer {
@@ -445,7 +456,7 @@ fn run() -> Result<(), String> {
         error: None,
         first_frame: false,
         image_root,
-        image_worker: None,
+        image_workers: [None, None],
         proxy: event_loop.create_proxy(),
         cursor: None,
         modifiers: ModifiersState::empty(),

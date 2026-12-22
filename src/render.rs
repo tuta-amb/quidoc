@@ -105,6 +105,7 @@ pub struct Renderer {
     zoom: f32,
     images: HashMap<usize, image::RgbaImage>,
     requested_images: HashSet<usize>,
+    pending_images: usize,
 }
 
 impl Renderer {
@@ -145,6 +146,7 @@ impl Renderer {
             zoom: 1.,
             images: HashMap::new(),
             requested_images: HashSet::new(),
+            pending_images: 0,
         })
     }
 
@@ -341,25 +343,29 @@ impl Renderer {
                 };
                 (true, after)
             }
-            Body::Image { alt, .. } => {
-                if let Some(image) = self.images.get(&ix) {
-                    let w = width.min(image.width() as f32 * v.scale);
-                    let h = (w * image.height() as f32 / image.width() as f32).max(1.);
-                    region.image = Some(Rect { x, y, w, h });
-                    y += h;
-                } else {
-                    let span = Span {
-                        text: format!("[{alt}]"),
-                        ink: Ink {
-                            italic: true,
-                            muted: true,
-                            ..Ink::default()
-                        },
-                    };
-                    let text = shaper.text(&[span], x, y, width, 1., Align::Start);
-                    y += text.height;
-                    region.texts.push(text);
-                }
+            Body::Image { alt, ratio, .. } => {
+                let h = ratio
+                    .map(|ratio| width / ratio)
+                    .unwrap_or(176. * v.scale)
+                    .clamp(32. * v.scale, 350. * v.scale);
+                region.image = Some(Rect { x, y, w: width, h });
+                let span = Span {
+                    text: format!("[{alt}]"),
+                    ink: Ink {
+                        italic: true,
+                        muted: true,
+                        ..Ink::default()
+                    },
+                };
+                region.texts.push(shaper.text(
+                    &[span],
+                    x + 6. * v.scale,
+                    y + 6. * v.scale,
+                    (width - 12. * v.scale).max(1.),
+                    1.,
+                    Align::Start,
+                ));
+                y += h;
                 (true, gap)
             }
             Body::Table(rows) => {
@@ -408,7 +414,7 @@ impl Renderer {
     pub fn next_images(&mut self) -> Vec<(usize, String)> {
         let mut jobs = Vec::new();
         for region in &self.layout.regions {
-            if self.requested_images.len() >= 12 || region.y >= self.scroll + self.viewport() {
+            if self.pending_images >= 3 || region.y >= self.scroll + self.viewport() {
                 break;
             }
             if region.end < self.scroll {
@@ -418,18 +424,31 @@ impl Renderer {
                 && self.requested_images.insert(region.block)
             {
                 jobs.push((region.block, source.clone()));
+                self.pending_images += 1;
             }
         }
         jobs
     }
 
-    pub fn image_ready(&mut self, block: usize, image: image::RgbaImage) {
-        self.images.insert(block, image);
-        // Reflow only the region index; keep the warmed glyph raster cache.
-        self.layout = Layout {
-            y: self.view.margin,
-            ..Layout::default()
-        };
+    pub fn image_ready(&mut self, block: usize, image: Option<image::RgbaImage>) {
+        self.pending_images = self.pending_images.saturating_sub(1);
+        if let Some(image) = image {
+            if self.images.len() >= 16 {
+                let current = self.layout.regions.partition_point(|r| r.end < self.scroll);
+                if let Some(near) = self.layout.regions.get(current).map(|r| r.block)
+                    && let Some(far) = self
+                        .images
+                        .keys()
+                        .copied()
+                        .max_by_key(|&k| k.abs_diff(near))
+                {
+                    self.images.remove(&far);
+                    self.requested_images.remove(&far);
+                }
+            }
+            self.images.insert(block, image);
+        }
+        // The reserved rectangle is unchanged. Scroll and selection don't move.
     }
 
     pub fn draw(&mut self, pixels: &mut [u32]) {
@@ -461,13 +480,30 @@ impl Renderer {
                     color,
                 );
             }
-            if let (Some(rect), Some(image)) = (region.image, self.images.get(&region.block)) {
-                frame.image(
+            if let Some(rect) = region.image {
+                if let Some(image) = self.images.get(&region.block) {
+                    let scale = (rect.w / image.width() as f32)
+                        .min(rect.h / image.height() as f32)
+                        .min(self.view.scale);
+                    let w = image.width() as f32 * scale;
+                    let h = image.height() as f32 * scale;
+                    frame.image(
+                        Rect {
+                            x: rect.x,
+                            y: rect.y - scroll,
+                            w,
+                            h,
+                        },
+                        image,
+                    );
+                    continue;
+                }
+                frame.rect(
                     Rect {
                         y: rect.y - scroll,
                         ..rect
                     },
-                    image,
+                    colors.code,
                 );
             }
             for text in &region.texts {
@@ -799,7 +835,7 @@ mod tests {
         let mut view = Renderer::new(
             config,
             Format::Markdown,
-            crate::document::parse(&text, Format::Markdown, false),
+            crate::document::parse(&text, Format::Markdown, false, false),
         )
         .unwrap();
         view.resize(640, 480, 1.0);

@@ -10,6 +10,7 @@ comrak = { version = "0.41", default-features = false }
 open = "5"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 percent-encoding = "2"
+ureq = { version = "3.6", default-features = false, features = ["rustls", "platform-verifier"] }
 scraper = { version = "0.24", default-features = false }
 ego-tree = "0.10"
 slug = "0.1"
