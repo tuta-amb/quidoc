@@ -16,6 +16,7 @@ pub struct Ink {
     pub italic: bool,
     pub strike: bool,
     pub underline: bool,
+    pub baseline_shift: i8,
     pub mono: bool,
     pub muted: bool,
     pub link: Option<Arc<str>>,
@@ -319,6 +320,10 @@ impl Builder {
                         }
                     });
                 for item in items {
+                    if let Some(id) = item.value().as_element().and_then(|e| e.attr("id")) {
+                        self.anchors.push(id.to_owned());
+                        self.used_anchors.insert(id.to_owned());
+                    }
                     if let Some(n) = item
                         .value()
                         .as_element()
@@ -475,6 +480,8 @@ impl Builder {
                     "em" | "i" | "cite" => style.italic = true,
                     "s" | "del" | "strike" => style.strike = true,
                     "u" | "ins" => style.underline = true,
+                    "sup" => style.baseline_shift = 1,
+                    "sub" => style.baseline_shift = -1,
                     "code" | "kbd" | "samp" => style.mono = true,
                     "a" => style.link = element.attr("href").and_then(link_target),
                     _ => {}
@@ -525,6 +532,7 @@ pub fn parse(input: &str, format: Format, local_images: bool) -> Vec<Block> {
                 options.extension.table = true;
                 options.extension.autolink = true;
                 options.extension.tasklist = true;
+                options.extension.footnotes = true;
                 // HTML goes to a restricted, inert text renderer, never a browser or WebView.
                 options.render.unsafe_ = true;
                 markdown = comrak::markdown_to_html(input, &options);
@@ -602,6 +610,34 @@ mod tests {
         );
         assert!(spans.iter().any(|s| s.ink.link.as_deref() == Some("#x")));
         assert!(spans.iter().any(|s| s.text.contains("\nnext")));
+    }
+
+    #[test]
+    fn footnotes_have_reciprocal_anchors() {
+        let blocks = parse(
+            "Reference.[^note]\n\n[^note]: Definition.",
+            Format::Markdown,
+            false,
+        );
+        assert!(blocks[0].anchors.contains(&"fnref-note".into()));
+        let Body::Text(reference) = &blocks[0].body else {
+            panic!()
+        };
+        assert!(reference.iter().any(
+            |span| span.ink.link.as_deref() == Some("#fn-note") && span.ink.baseline_shift == 1
+        ));
+        let note = blocks
+            .iter()
+            .find(|b| b.anchors.contains(&"fn-note".into()))
+            .unwrap();
+        let Body::Text(definition) = &note.body else {
+            panic!()
+        };
+        assert!(
+            definition
+                .iter()
+                .any(|span| span.ink.link.as_deref() == Some("#fnref-note"))
+        );
     }
 
     #[test]

@@ -498,7 +498,12 @@ impl Renderer {
                         } else {
                             colors.foreground
                         };
-                        let baseline = (oy + run.line_y).round();
+                        let shift = match ink.baseline_shift {
+                            1 => glyph.font_size * 0.41,
+                            -1 => -glyph.font_size * 0.23,
+                            _ => 0.,
+                        };
+                        let baseline = (oy + run.line_y - shift).round();
                         let physical = glyph.physical((ox, baseline), 1.);
                         let xmin = text.clip.x.floor() as i32;
                         let xmax = (text.clip.x + text.clip.w).ceil() as i32;
@@ -591,27 +596,30 @@ impl Shaper<'_> {
         let spacing = self.config.typography.letter_spacing;
         let attrs = Attrs::new().letter_spacing(spacing);
         let spans_iter = spans.iter().enumerate().map(|(i, s)| {
-            (
-                s.text.as_str(),
+            let attrs = attrs
+                .clone()
+                .metadata(i + 1)
+                .family(if s.ink.mono {
+                    Family::Monospace
+                } else {
+                    Family::SansSerif
+                })
+                .style(if s.ink.italic {
+                    Style::Italic
+                } else {
+                    Style::Normal
+                })
+                .weight(if s.ink.bold {
+                    Weight::BOLD
+                } else {
+                    Weight::NORMAL
+                });
+            let attrs = if s.ink.baseline_shift == 0 {
                 attrs
-                    .clone()
-                    .metadata(i + 1)
-                    .family(if s.ink.mono {
-                        Family::Monospace
-                    } else {
-                        Family::SansSerif
-                    })
-                    .style(if s.ink.italic {
-                        Style::Italic
-                    } else {
-                        Style::Normal
-                    })
-                    .weight(if s.ink.bold {
-                        Weight::BOLD
-                    } else {
-                        Weight::NORMAL
-                    }),
-            )
+            } else {
+                attrs.metrics(Metrics::new(font_size * 0.70, line_height))
+            };
+            (s.text.as_str(), attrs)
         });
         let align = match align {
             Align::Start => None,
