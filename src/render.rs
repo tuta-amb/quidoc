@@ -5,7 +5,10 @@ use crate::{
 use cosmic_text::{
     Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, Style, SwashCache, Weight, fontdb,
 };
-use std::sync::Arc;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 const FONTS: [&[u8]; 5] = [
     include_bytes!("../fonts/regular.ttf"),
@@ -50,6 +53,7 @@ struct Region {
     block: usize,
     rectangles: Vec<(Rect, Rgb)>,
     texts: Vec<Text>,
+    image: Option<Rect>,
 }
 
 #[derive(Default)]
@@ -99,6 +103,8 @@ pub struct Renderer {
     view: View,
     scroll: f32,
     zoom: f32,
+    images: HashMap<usize, image::RgbaImage>,
+    requested_images: HashSet<usize>,
 }
 
 impl Renderer {
@@ -137,6 +143,8 @@ impl Renderer {
             view,
             scroll: 0.,
             zoom: 1.,
+            images: HashMap::new(),
+            requested_images: HashSet::new(),
         })
     }
 
@@ -242,6 +250,7 @@ impl Renderer {
             block: ix,
             rectangles: vec![],
             texts: vec![],
+            image: None,
         };
         let indent = (f32::from(block.depth) * 25. + f32::from(block.quote) * 16.) * v.scale;
         let x = v.x + indent.min(v.measure * 0.55);
@@ -320,6 +329,26 @@ impl Renderer {
                 };
                 (true, after)
             }
+            Body::Image { alt, .. } => {
+                if let Some(image) = self.images.get(&ix) {
+                    let w = width.min(image.width() as f32 * v.scale);
+                    let h = (w * image.height() as f32 / image.width() as f32).max(1.);
+                    region.image = Some(Rect { x, y, w, h });
+                    y += h;
+                } else {
+                    let span = Span {
+                        text: format!("[{alt}]"),
+                        ink: Ink {
+                            italic: true,
+                            ..Ink::default()
+                        },
+                    };
+                    let text = shaper.text(&[span], x, y, width, 1., Align::Start);
+                    y += text.height;
+                    region.texts.push(text);
+                }
+                (true, gap)
+            }
             Body::Table(rows) => {
                 if l.row == 0 {
                     l.columns = rows
@@ -363,6 +392,33 @@ impl Renderer {
         true
     }
 
+    pub fn next_images(&mut self) -> Vec<(usize, String)> {
+        let mut jobs = Vec::new();
+        for region in &self.layout.regions {
+            if self.requested_images.len() >= 12 || region.y >= self.scroll + self.viewport() {
+                break;
+            }
+            if region.end < self.scroll {
+                continue;
+            }
+            if let Body::Image { source, .. } = &self.blocks[region.block].body {
+                if self.requested_images.insert(region.block) {
+                    jobs.push((region.block, source.clone()));
+                }
+            }
+        }
+        jobs
+    }
+
+    pub fn image_ready(&mut self, block: usize, image: image::RgbaImage) {
+        self.images.insert(block, image);
+        // Reflow only the region index; keep the warmed glyph raster cache.
+        self.layout = Layout {
+            y: self.view.margin,
+            ..Layout::default()
+        };
+    }
+
     pub fn draw(&mut self, pixels: &mut [u32]) {
         let v = self.view;
         let bottom = self.scroll + v.height as f32;
@@ -390,6 +446,15 @@ impl Renderer {
                         ..rect
                     },
                     color,
+                );
+            }
+            if let (Some(rect), Some(image)) = (region.image, self.images.get(&region.block)) {
+                frame.image(
+                    Rect {
+                        y: rect.y - scroll,
+                        ..rect
+                    },
+                    image,
                 );
             }
             for text in &region.texts {
@@ -661,6 +726,21 @@ impl Frame<'_> {
         }
     }
 
+    fn image(&mut self, rect: Rect, image: &image::RgbaImage) {
+        let x0 = rect.x.round() as i32;
+        let y0 = rect.y.round() as i32;
+        let width = rect.w.round().max(1.) as i32;
+        let height = rect.h.round().max(1.) as i32;
+        for y in y0.max(0)..(y0 + height).min(self.height as i32) {
+            let source_y = (y - y0) as u64 * u64::from(image.height()) / height as u64;
+            for x in x0.max(0)..(x0 + width).min(self.width as i32) {
+                let source_x = (x - x0) as u64 * u64::from(image.width()) / width as u64;
+                let [r, g, b, a] = image.get_pixel(source_x as u32, source_y as u32).0;
+                self.blend(x, y, Color::rgba(r, g, b, a));
+            }
+        }
+    }
+
     #[inline]
     fn blend(&mut self, x: i32, y: i32, source: Color) {
         if (x as usize) >= self.width || (y as usize) >= self.height {
@@ -697,7 +777,7 @@ mod tests {
         let mut view = Renderer::new(
             config,
             Format::Markdown,
-            crate::document::parse(&text, Format::Markdown),
+            crate::document::parse(&text, Format::Markdown, false),
         )
         .unwrap();
         view.resize(640, 480, 1.0);

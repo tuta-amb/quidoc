@@ -51,6 +51,7 @@ pub struct TableRow {
 pub enum Body {
     Text(Vec<Span>),
     Rule,
+    Image { source: String, alt: String },
     Table(Vec<TableRow>),
 }
 
@@ -116,6 +117,7 @@ struct Builder {
     marker: String,
     anchors: Vec<String>,
     used_anchors: HashSet<String>,
+    local_images: bool,
 }
 
 type Dom<'a> = NodeRef<'a, Node>;
@@ -365,16 +367,25 @@ impl Builder {
                     .attr("alt")
                     .filter(|s| !s.is_empty())
                     .unwrap_or("Image");
-                self.flow.text(
-                    &format!("[{alt}]"),
-                    &Ink {
-                        link: ink
-                            .link
-                            .clone()
-                            .or_else(|| element.attr("src").and_then(link_target)),
-                        ..ink.clone()
-                    },
-                );
+                let source = element.attr("src").unwrap_or("");
+                if self.local_images && crate::media::local_relative(source).is_some() {
+                    self.flush();
+                    self.emit(
+                        Body::Image {
+                            source: source.to_owned(),
+                            alt: alt.to_owned(),
+                        },
+                        false,
+                    );
+                } else {
+                    self.flow.text(
+                        &format!("[{alt}]"),
+                        &Ink {
+                            link: ink.link.clone().or_else(|| link_target(source)),
+                            ..ink.clone()
+                        },
+                    );
+                }
             }
             "table" => {
                 self.flush();
@@ -483,8 +494,11 @@ impl Builder {
     }
 }
 
-pub fn parse(input: &str, format: Format) -> Vec<Block> {
-    let mut b = Builder::default();
+pub fn parse(input: &str, format: Format, local_images: bool) -> Vec<Block> {
+    let mut b = Builder {
+        local_images,
+        ..Builder::default()
+    };
     match format {
         Format::Plain => {
             // Keep indentation and line breaks. Separate lines also let the first viewport
@@ -532,6 +546,7 @@ mod tests {
         let blocks = parse(
             "# Heading\n\n- [x] item\n- [ ] open\n\n~~two~~ https://example.org\n\n| A | B |\n|---|--:|\n| A\\|X | 42 |\n\n<script>alert(1)</script>\n",
             Format::Markdown,
+            false,
         );
         assert_eq!(blocks[0].heading, 1);
         assert_eq!(blocks[0].anchors, ["heading"]);
@@ -562,6 +577,7 @@ mod tests {
         let blocks = parse(
             "<title>hidden</title><h2 id=x>Hello &amp; <em>world</em></h2><script>hidden</script><p><a href='javascript:alert(1)'>bad</a> <a href='#x'>good</a><br>next</p>",
             Format::Html,
+            false,
         );
         assert_eq!(blocks.len(), 2);
         assert_eq!(blocks[0].anchors, ["x"]);
@@ -583,7 +599,7 @@ mod tests {
 
     #[test]
     fn plain_is_literal_and_keeps_line_breaks() {
-        let blocks = parse("  # hello\r\n\r\n  <em>word</em>\r\n", Format::Plain);
+        let blocks = parse("  # hello\r\n\r\n  <em>word</em>\r\n", Format::Plain, false);
         let Body::Text(first) = &blocks[0].body else {
             panic!()
         };

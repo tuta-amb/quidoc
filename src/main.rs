@@ -1,5 +1,6 @@
 mod config;
 mod document;
+mod media;
 mod render;
 
 use config::Config;
@@ -15,17 +16,18 @@ use std::{
     path::PathBuf,
     process::ExitCode,
     rc::Rc,
+    sync::mpsc,
 };
 use winit::{
     application::ApplicationHandler,
     dpi::LogicalSize,
     event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
-    event_loop::{ActiveEventLoop, EventLoop},
+    event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy},
     keyboard::{Key, ModifiersState, NamedKey},
     window::{CursorIcon, Window, WindowId},
 };
 
-const HELP: &str = "Usage: quidoc [-f markdown|plain|html] [--config FILE] [FILE|-]\n\
+const HELP: &str = "Usage: quidoc [-f markdown|plain|html] [--config FILE] [--local-images] [FILE|-]\n\
 Reads a UTF-8 file or piped stdin. Markdown (GFM) is the default.\n\
 Scroll using wheel, arrows, j/k, Space, Page Up/Down, or Home/End.\n\
 Use +, -, or 0 to zoom, and q or Escape to close.";
@@ -36,6 +38,7 @@ struct Args {
     format: Format,
     path: Option<PathBuf>,
     config: Option<PathBuf>,
+    local_images: bool,
 }
 
 enum Action {
@@ -59,6 +62,10 @@ fn cli(args: impl IntoIterator<Item = OsString>) -> Result<Action, String> {
             }
             if arg == "--version" || arg == "-V" {
                 return Ok(Action::Version);
+            }
+            if arg == "--local-images" {
+                result.local_images = true;
+                continue;
             }
             if arg == "--config" {
                 result.config = Some(iter.next().ok_or("--config needs a path")?.into());
@@ -143,6 +150,8 @@ fn read_input(args: &Args) -> Result<(String, String), String> {
     Ok((input, title))
 }
 
+type MediaEvent = (usize, image::RgbaImage);
+
 struct Viewer {
     title: String,
     window: Option<Rc<Window>>,
@@ -151,11 +160,51 @@ struct Viewer {
     size: (u32, u32),
     error: Option<String>,
     first_frame: bool,
+    image_root: Option<PathBuf>,
+    image_worker: Option<mpsc::Sender<(usize, String)>>,
+    proxy: EventLoopProxy<MediaEvent>,
     cursor: Option<(f32, f32)>,
     modifiers: ModifiersState,
 }
 
-impl ApplicationHandler for Viewer {
+impl Viewer {
+    fn queue_images(&mut self) {
+        let Some(root) = &self.image_root else {
+            return;
+        };
+        let jobs = self.renderer.next_images();
+        if jobs.is_empty() {
+            return;
+        }
+        let queue = self.image_worker.get_or_insert_with(|| {
+            let (send, receive) = mpsc::channel::<(usize, String)>();
+            let root = root.clone();
+            let proxy = self.proxy.clone();
+            std::thread::spawn(move || {
+                while let Ok((block, source)) = receive.recv() {
+                    if let Some(image) = media::load(&root, &source) {
+                        if proxy.send_event((block, image)).is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+            send
+        });
+        for job in jobs {
+            let _ = queue.send(job);
+        }
+    }
+}
+
+impl ApplicationHandler<MediaEvent> for Viewer {
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, (block, image): MediaEvent) {
+        self.renderer.image_ready(block, image);
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
@@ -189,7 +238,7 @@ impl ApplicationHandler for Viewer {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
-        let Some(window) = self.window.as_ref().filter(|w| w.id() == id) else {
+        let Some(window) = self.window.as_ref().filter(|w| w.id() == id).cloned() else {
             return;
         };
         let redraw = match event {
@@ -218,11 +267,14 @@ impl ApplicationHandler for Viewer {
                 if let Err(error) = result {
                     self.error = Some(format!("could not present the document: {error}"));
                     event_loop.exit();
-                } else if !self.first_frame {
-                    self.first_frame = true;
-                    if env::var_os("QUIDOC_TRACE").is_some() {
-                        eprintln!("quidoc: submitted first document frame");
+                } else {
+                    if !self.first_frame {
+                        self.first_frame = true;
+                        if env::var_os("QUIDOC_TRACE").is_some() {
+                            eprintln!("quidoc: submitted first document frame");
+                        }
                     }
+                    self.queue_images();
                 }
                 false
             }
@@ -353,11 +405,27 @@ fn run() -> Result<(), String> {
     let (input, title) = read_input(&args)?;
     let config = Config::load(args.config.as_deref())?;
     let size = (config.window.width, config.window.height);
-    let blocks = document::parse(&input, args.format);
+    let image_root = if args.local_images {
+        let base = args
+            .path
+            .as_deref()
+            .filter(|p| p.as_os_str() != "-")
+            .and_then(|p| p.parent())
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        Some(
+            base.canonicalize()
+                .map_err(|e| format!("cannot open image directory: {e}"))?,
+        )
+    } else {
+        None
+    };
+    let blocks = document::parse(&input, args.format, image_root.is_some());
     drop(input);
     let renderer = Renderer::new(config, args.format, blocks)?;
-    let event_loop =
-        EventLoop::new().map_err(|e| format!("could not initialize the display: {e}"))?;
+    let event_loop = EventLoop::<MediaEvent>::with_user_event()
+        .build()
+        .map_err(|e| format!("could not initialize the display: {e}"))?;
     let mut app = Viewer {
         title,
         window: None,
@@ -366,6 +434,9 @@ fn run() -> Result<(), String> {
         renderer,
         error: None,
         first_frame: false,
+        image_root,
+        image_worker: None,
+        proxy: event_loop.create_proxy(),
         cursor: None,
         modifiers: ModifiersState::empty(),
     };
