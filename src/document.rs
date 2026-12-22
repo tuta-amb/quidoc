@@ -44,6 +44,8 @@ pub struct Cell {
     pub spans: Vec<Span>,
     pub align: Align,
     pub colspan: usize,
+    pub rowspan: usize,
+    pub column: usize,
 }
 
 #[derive(Debug, Default)]
@@ -175,6 +177,12 @@ fn raw_text(node: Dom<'_>, into: &mut String) {
     while let Some(node) = stack.pop() {
         if let Node::Text(text) = node.value() {
             into.push_str(text);
+        } else if node
+            .value()
+            .as_element()
+            .is_some_and(|e| e.name() == "br" && e.attr("hidden").is_none())
+        {
+            into.push('\n');
         } else if !node
             .value()
             .as_element()
@@ -324,9 +332,11 @@ impl Builder {
                 self.flush();
                 self.depth += 1;
                 let reversed = element.attr("reversed").is_some();
-                let items = node
-                    .children()
-                    .filter(|ch| ch.value().as_element().is_some_and(|e| e.name() == "li"));
+                let items = node.children().filter(|ch| {
+                    ch.value()
+                        .as_element()
+                        .is_some_and(|e| e.name() == "li" && e.attr("hidden").is_none())
+                });
                 let mut index: i64 = element
                     .attr("start")
                     .and_then(|s| s.parse().ok())
@@ -429,6 +439,22 @@ impl Builder {
             "table" => {
                 self.flush();
                 let mut rows = Vec::new();
+                for caption in node
+                    .children()
+                    .filter_map(ElementRef::wrap)
+                    .filter(|el| el.value().name() == "caption" && el.attr("hidden").is_none())
+                {
+                    self.children(
+                        *caption,
+                        &Ink {
+                            italic: true,
+                            muted: true,
+                            ..ink.clone()
+                        },
+                        budget,
+                    );
+                    self.flush();
+                }
                 fn read_rows(node: Dom<'_>, rows: &mut Vec<TableRow>, ink: &Ink, budget: u16) {
                     if budget <= 1 {
                         return;
@@ -437,12 +463,17 @@ impl Builder {
                         let Some(e) = ch.value().as_element() else {
                             continue;
                         };
+                        if e.attr("hidden").is_some() {
+                            continue;
+                        }
                         match e.name() {
                             "thead" | "tbody" | "tfoot" => read_rows(ch, rows, ink, budget - 1),
                             "tr" => {
                                 let mut row = TableRow::default();
                                 for el in ch.children().filter_map(ElementRef::wrap) {
-                                    if !matches!(el.value().name(), "th" | "td") {
+                                    if !matches!(el.value().name(), "th" | "td")
+                                        || el.attr("hidden").is_some()
+                                    {
                                         continue;
                                     }
                                     let header = el.value().name() == "th";
@@ -479,6 +510,12 @@ impl Builder {
                                     });
                                     row.cells.push(Cell {
                                         spans,
+                                        column: 0,
+                                        rowspan: el
+                                            .attr("rowspan")
+                                            .and_then(|s| s.parse::<usize>().ok())
+                                            .unwrap_or(1)
+                                            .clamp(1, 128),
                                         align: match align {
                                             Some("center") => Align::Center,
                                             Some("right") => Align::End,
@@ -501,6 +538,28 @@ impl Builder {
                 }
                 read_rows(node, &mut rows, ink, budget);
                 if !rows.is_empty() {
+                    let mut occupied = [0usize; 128];
+                    for (i, row) in rows.iter_mut().enumerate() {
+                        let mut column = 0;
+                        row.cells.retain_mut(|cell| {
+                            // HTML exposes positive spans. Bound pathological markup so a
+                            // single row cannot force thousands of cells onto the first frame.
+                            while column + cell.colspan <= occupied.len()
+                                && occupied[column..column + cell.colspan]
+                                    .iter()
+                                    .any(|&until| until > i)
+                            {
+                                column += 1;
+                            }
+                            if column + cell.colspan > occupied.len() {
+                                return false;
+                            }
+                            cell.column = column;
+                            occupied[column..column + cell.colspan].fill(i + cell.rowspan);
+                            column += cell.colspan;
+                            true
+                        });
+                    }
                     self.emit(Body::Table(rows), false);
                 }
             }
@@ -728,6 +787,28 @@ mod tests {
         );
         assert!(spans.iter().any(|s| s.ink.link.as_deref() == Some("#x")));
         assert!(spans.iter().any(|s| s.text.contains("\nnext")));
+    }
+
+    #[test]
+    fn primitive_html_hides_nested_nodes_and_places_spanning_cells() {
+        let source = "<ul><li hidden>Hide list</li><li>Keep list</li></ul><pre>one<br>two</pre><table><caption>Caption</caption><thead hidden><tr><th>Hide heading</th></tr></thead><tr hidden><td>Hide row</td></tr><tr><td rowspan=2>A</td><td hidden>Hide cell</td><td>B</td></tr><tr><td>C</td></tr></table>";
+        let blocks = parse(source, Format::Html, false, false);
+        assert_eq!(blocks.len(), 4);
+        let Body::Text(code) = &blocks[1].body else {
+            panic!()
+        };
+        assert_eq!(code[0].text, "one\ntwo");
+        let Body::Text(caption) = &blocks[2].body else {
+            panic!()
+        };
+        assert_eq!(caption[0].text, "Caption");
+        let Body::Table(rows) = &blocks[3].body else {
+            panic!()
+        };
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].cells.len(), 2);
+        assert_eq!(rows[1].cells[0].column, 1);
+        assert_eq!(rows[1].cells[0].spans[0].text, "C");
     }
 
     #[test]

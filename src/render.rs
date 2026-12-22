@@ -553,7 +553,7 @@ impl Renderer {
                 if l.row == 0 {
                     l.columns = rows
                         .iter()
-                        .map(|row| row.cells.iter().map(|cell| cell.colspan).sum())
+                        .flat_map(|row| row.cells.iter().map(|cell| cell.column + cell.colspan))
                         .max()
                         .unwrap_or(1)
                         .max(1);
@@ -908,10 +908,10 @@ impl Shaper<'_> {
         let each = width / columns as f32;
         let pad = (8. * self.scale).min(each / 4.);
         let border = self.scale.max(1.);
-        let mut cell_x = x;
-        let mut height: f32 = 0.;
+        let mut height: f32 = (self.config.typography.font_size + 8.) * self.scale;
         let mut edges = vec![x];
         for cell in &row.cells {
+            let cell_x = x + each * cell.column as f32;
             let w = each * cell.colspan as f32;
             let text = self.text(
                 &cell.spans,
@@ -923,12 +923,12 @@ impl Shaper<'_> {
             );
             height = height.max(text.height + 2. * pad);
             region.texts.push(text);
-            cell_x += w;
-            edges.push(cell_x.min(x + width - border));
+            edges.push(cell_x);
+            edges.push((cell_x + w).min(x + width - border));
         }
-        if cell_x < x + width - border {
-            edges.push(x + width - border);
-        }
+        edges.push(x + width - border);
+        edges.sort_by(|a, b| a.total_cmp(b));
+        edges.dedup();
         if row.header || index % 2 == 1 {
             region.rectangles.push((
                 Rect {
