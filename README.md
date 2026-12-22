@@ -2,7 +2,7 @@
 
 A small read-only window for reading terminal output in proportional type. Native Wayland and Windows. One process per document, no web engine, no daemon.
 
-> **Slop disclaimer:** This is AI-generated slop written at the account owner's request. It was visually tested under nested Weston on Linux. CI builds both platforms, tests the parser and renderer, and includes native display smoke tests. Windows display latency has not been measured. Read the code before trusting it.
+> **Slop disclaimer:** This is AI-generated slop written at the account owner's request. It was visually tested under Weston and Hyprland on Linux. CI builds both platforms, tests the parser and renderer, and includes native display smoke tests. Windows display latency has not been measured. Read the code before trusting it.
 
 ## Run
 
@@ -30,6 +30,36 @@ Drag to select text, double-click to select a word, and press `Ctrl-C` to copy. 
 
 - **Artifacts:** use a successful [CI run](https://github.com/tuta-amb/quidoc/actions) and download `quidoc-linux-x86_64` or `quidoc-windows-x86_64`. On Linux, `chmod +x quidoc` after extracting, then place it on `PATH`. The Linux artifact is built on Ubuntu 22.04. Use a native build if it's not compatible with your distribution.
 - **Source:** `cargo install --path . --locked` from a clone. Or run `cargo build --release --locked` and use `target/release/quidoc` (Linux) or `target\release\quidoc.exe` (Windows). A current stable Rust toolchain is required. Windows uses the MSVC Rust toolchain and Visual Studio C++ build tools. Linux requires an active Wayland session with the Wayland, cursor, and xkbcommon runtime libraries. It doesn't need a GUI toolkit or XWayland.
+
+## Hyprland window swallowing
+
+[![Quidoc opening a Markdown file from Foot and returning to the same terminal tile on exit](docs/hyprland-demo.gif)](docs/hyprland-demo.mp4?raw=true)
+
+[Watch the MP4](docs/hyprland-demo.mp4?raw=true) (8 seconds, recorded on Hyprland).
+
+Run `quidoc README.md` in the foreground from your terminal. With [Hyprland window swallowing](https://wiki.hypr.land/configuring/core/config-options/#misc) enabled, quidoc replaces the terminal tile while you read. Press `q` to close it and return to the same terminal. Quidoc's Wayland app ID is `quidoc`; the swallow regex matches the **terminal's** class, not quidoc's app ID. Run `hyprctl clients` to check the class if yours has a custom name.
+
+For a Lua config (`hyprland.lua`):
+
+```lua
+hl.config({
+  misc = {
+    enable_swallow = true,
+    swallow_regex = "^(foot|kitty)$",
+  },
+})
+```
+
+For a Hyprlang config (`hyprland.conf`):
+
+```ini
+misc {
+    enable_swallow = true
+    swallow_regex = ^(foot|kitty)$
+}
+```
+
+Replace `foot|kitty` with the terminal classes you want to swallow. This is a compositor-wide setting, so other apps started directly from those terminals can swallow them too.
 
 ## Style and custom fonts
 
