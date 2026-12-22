@@ -144,8 +144,12 @@ impl Renderer {
             db.load_system_fonts();
         }
         for path in &config.typography.font_files {
+            let before = db.faces().count();
             db.load_font_file(path)
                 .map_err(|e| format!("cannot load font {}: {e}", path.display()))?;
+            if db.faces().count() == before {
+                return Err(format!("no usable font faces in {}", path.display()));
+            }
         }
         for family in [&config.typography.family, &config.typography.mono_family] {
             if !db
