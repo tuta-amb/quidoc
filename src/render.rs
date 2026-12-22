@@ -132,6 +132,8 @@ pub struct Renderer {
     requested_images: HashSet<usize>,
     pending_images: usize,
     selection: Option<Selection>,
+    missing_glyph: bool,
+    fallback_requested: bool,
 }
 
 impl Renderer {
@@ -164,6 +166,7 @@ impl Renderer {
         db.set_sans_serif_family(config.typography.family.clone());
         db.set_monospace_family(config.typography.mono_family.clone());
         let view = View::new(&config, 1, 1, 1.);
+        let fallback_requested = config.system_font_fallback;
         Ok(Self {
             config,
             format,
@@ -178,7 +181,22 @@ impl Renderer {
             requested_images: HashSet::new(),
             pending_images: 0,
             selection: None,
+            missing_glyph: false,
+            fallback_requested,
         })
+    }
+
+    pub fn fallback_job(&mut self) -> Option<(fontdb::Database, String)> {
+        if self.fallback_requested || !self.missing_glyph {
+            return None;
+        }
+        self.fallback_requested = true;
+        Some((self.fonts.db().clone(), self.fonts.locale().to_owned()))
+    }
+
+    pub fn fallback_ready(&mut self, db: fontdb::Database, locale: String) {
+        self.fonts = FontSystem::new_with_locale_and_db(locale, db);
+        self.reset();
     }
 
     pub fn replace_document(&mut self, blocks: Vec<Block>) {
@@ -713,6 +731,7 @@ impl Renderer {
                         break;
                     }
                     for glyph in run.glyphs {
+                        self.missing_glyph |= glyph.glyph_id == 0;
                         let x = ox + glyph.x;
                         let ink = &text.inks[glyph.metadata];
                         let run_rect = Rect {

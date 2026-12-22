@@ -161,6 +161,7 @@ fn read_input(args: &Args) -> Result<(String, String), String> {
 enum AppEvent {
     Image(usize, Option<image::RgbaImage>),
     Document(Vec<document::Block>),
+    Fallback(cosmic_text::fontdb::Database, String),
 }
 
 struct PointerDown {
@@ -231,6 +232,10 @@ impl ApplicationHandler<AppEvent> for Viewer {
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: AppEvent) {
         match event {
             AppEvent::Image(block, image) => self.renderer.image_ready(block, image),
+            AppEvent::Fallback(db, locale) => {
+                self.renderer.fallback_ready(db, locale);
+                self.pointer_down = None;
+            }
             AppEvent::Document(blocks) => {
                 self.renderer.replace_document(blocks);
                 self.loading = false;
@@ -321,6 +326,13 @@ impl ApplicationHandler<AppEvent> for Viewer {
                         }
                     }
                     self.finish_document_in_background();
+                    if let Some((mut db, locale)) = self.renderer.fallback_job() {
+                        let proxy = self.proxy.clone();
+                        std::thread::spawn(move || {
+                            db.load_system_fonts();
+                            let _ = proxy.send_event(AppEvent::Fallback(db, locale));
+                        });
+                    }
                     if !self.loading {
                         self.queue_images();
                     }
