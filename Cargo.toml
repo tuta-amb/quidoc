@@ -2,10 +2,12 @@
 name = "quidoc"
 version = "0.1.0"
 edition = "2024"
+license = "Unlicense"
 description = "A fast, proportional text and Markdown viewer for Wayland and Windows"
 
 [dependencies]
 comrak = { version = "0.41", default-features = false }
+open = "5"
 scraper = { version = "0.24", default-features = false }
 ego-tree = "0.10"
 slug = "0.1"

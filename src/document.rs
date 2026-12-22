@@ -509,7 +509,7 @@ pub fn parse(input: &str, format: Format) -> Vec<Block> {
                 options.extension.autolink = true;
                 options.extension.tasklist = true;
                 // HTML goes to a restricted, inert text renderer, never a browser or WebView.
-                options.render.r#unsafe = true;
+                options.render.unsafe_ = true;
                 markdown = comrak::markdown_to_html(input, &options);
                 markdown.as_str()
             } else {
