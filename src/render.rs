@@ -1,0 +1,714 @@
+use crate::{
+    config::{Config, Rgb},
+    document::{Align, Block, Body, Format, Ink, Span, TableRow},
+};
+use cosmic_text::{
+    Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, Style, SwashCache, Weight, fontdb,
+};
+use std::sync::Arc;
+
+const FONTS: [&[u8]; 5] = [
+    include_bytes!("../fonts/regular.ttf"),
+    include_bytes!("../fonts/bold.ttf"),
+    include_bytes!("../fonts/italic.ttf"),
+    include_bytes!("../fonts/bold-italic.ttf"),
+    include_bytes!("../fonts/mono.ttf"),
+];
+
+#[derive(Clone, Copy, Debug)]
+struct Rect {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+impl Rect {
+    fn contains(self, x: f32, y: f32) -> bool {
+        x >= self.x && y >= self.y && x < self.x + self.w && y < self.y + self.h
+    }
+}
+
+#[derive(Clone)]
+struct Hover {
+    area: Rect,
+    link: Arc<str>,
+}
+
+struct Text {
+    buffer: Buffer,
+    x: f32,
+    y: f32,
+    height: f32,
+    inks: Vec<Ink>,
+    clip: Rect,
+}
+
+struct Region {
+    y: f32,
+    end: f32,
+    block: usize,
+    rectangles: Vec<(Rect, Rgb)>,
+    texts: Vec<Text>,
+}
+
+#[derive(Default)]
+struct Layout {
+    regions: Vec<Region>,
+    block: usize,
+    row: usize,
+    columns: usize,
+    y: f32,
+    links: Vec<Hover>,
+}
+
+#[derive(Clone, Copy)]
+struct View {
+    width: u32,
+    height: u32,
+    scale: f32,
+    margin: f32,
+    x: f32,
+    measure: f32,
+}
+
+impl View {
+    fn new(c: &Config, width: u32, height: u32, scale: f32) -> Self {
+        let margin = (c.spacing.margin * scale).min(width.min(height) as f32 / 4.0);
+        let measure = (c.spacing.measure * scale)
+            .min(width as f32 - 2.0 * margin)
+            .max(1.0);
+        Self {
+            width,
+            height,
+            scale,
+            margin,
+            measure,
+            x: ((width as f32 - measure) / 2.0).round(),
+        }
+    }
+}
+
+pub struct Renderer {
+    config: Config,
+    format: Format,
+    blocks: Vec<Block>,
+    fonts: FontSystem,
+    swash: SwashCache,
+    layout: Layout,
+    view: View,
+    scroll: f32,
+    zoom: f32,
+}
+
+impl Renderer {
+    pub fn new(config: Config, format: Format, blocks: Vec<Block>) -> Result<Self, String> {
+        let mut db = fontdb::Database::new();
+        for font in FONTS {
+            db.load_font_data(font.to_vec());
+        }
+        if config.system_font_fallback {
+            db.load_system_fonts();
+        }
+        for path in &config.typography.font_files {
+            db.load_font_file(path)
+                .map_err(|e| format!("cannot load font {}: {e}", path.display()))?;
+        }
+        for family in [&config.typography.family, &config.typography.mono_family] {
+            if !db
+                .faces()
+                .any(|face| face.families.iter().any(|(name, _)| name == family))
+            {
+                return Err(format!(
+                    "font family {family:?} not loaded; check typography.font_files"
+                ));
+            }
+        }
+        db.set_sans_serif_family(config.typography.family.clone());
+        db.set_monospace_family(config.typography.mono_family.clone());
+        let view = View::new(&config, 1, 1, 1.);
+        Ok(Self {
+            config,
+            format,
+            blocks,
+            fonts: FontSystem::new_with_locale_and_db("en-US".into(), db),
+            swash: SwashCache::new(),
+            layout: Layout::default(),
+            view,
+            scroll: 0.,
+            zoom: 1.,
+        })
+    }
+
+    fn reset(&mut self) {
+        self.layout = Layout {
+            y: self.view.margin,
+            ..Layout::default()
+        };
+        self.swash = SwashCache::new();
+    }
+
+    fn metrics(&self, width: u32, height: u32, scale: f32) -> View {
+        View::new(&self.config, width, height, scale * self.zoom)
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32, scale: f32) {
+        let view = self.metrics(width, height, scale);
+        let changed = self.view.width != width
+            || self.view.scale != view.scale
+            || self.view.margin != view.margin;
+        self.view = view;
+        if changed {
+            self.reset();
+        }
+    }
+
+    pub fn zoom(&mut self, factor: f32, scale: f32) {
+        let next = if factor == 0. {
+            1.
+        } else {
+            (self.zoom * factor).clamp(0.6, 2.5)
+        };
+        self.scroll *= next / self.zoom;
+        self.zoom = next;
+        self.resize(self.view.width, self.view.height, scale);
+    }
+
+    pub fn scroll_by(&mut self, delta: f32) {
+        self.scroll = (self.scroll + delta).max(0.);
+    }
+    pub fn viewport(&self) -> f32 {
+        self.view.height as f32
+    }
+    pub fn top(&mut self) {
+        self.scroll = 0.;
+    }
+    pub fn end(&mut self) {
+        self.layout_to(f32::INFINITY);
+        self.scroll = self.maximum();
+    }
+
+    pub fn link_at(&self, x: f32, y: f32) -> Option<Arc<str>> {
+        self.layout
+            .links
+            .iter()
+            .find(|hit| hit.area.contains(x, y))
+            .map(|hit| hit.link.clone())
+    }
+
+    pub fn anchor(&mut self, anchor: &str) {
+        if anchor.is_empty() {
+            self.top();
+            return;
+        }
+        let Some(target) = self
+            .blocks
+            .iter()
+            .position(|b| b.anchors.iter().any(|a| a == anchor))
+        else {
+            return;
+        };
+        while self.layout.block <= target && self.layout_one() {}
+        if let Some(region) = self.layout.regions.iter().find(|r| r.block == target) {
+            self.scroll = (region.y - self.view.margin).max(0.);
+        }
+    }
+
+    fn maximum(&self) -> f32 {
+        (self.layout.y + self.view.margin - self.view.height as f32).max(0.)
+    }
+
+    fn layout_to(&mut self, y: f32) {
+        while self.layout.y <= y && self.layout_one() {}
+    }
+
+    fn layout_one(&mut self) -> bool {
+        let l = &mut self.layout;
+        let ix = l.block;
+        let Some(block) = self.blocks.get(ix) else {
+            return false;
+        };
+        let v = self.view;
+        let c = &self.config;
+        let gap = c.spacing.paragraph_gap * v.scale;
+        let mut shaper = Shaper {
+            fonts: &mut self.fonts,
+            config: c,
+            scale: v.scale,
+        };
+        let mut region = Region {
+            y: l.y,
+            end: l.y,
+            block: ix,
+            rectangles: vec![],
+            texts: vec![],
+        };
+        let indent = (f32::from(block.depth) * 25. + f32::from(block.quote) * 16.) * v.scale;
+        let x = v.x + indent.min(v.measure * 0.55);
+        let width = (v.measure - (x - v.x)).max(1.);
+        let mut y = l.y;
+        let (advance, after) = match &block.body {
+            Body::Rule => {
+                y += 4. * v.scale;
+                region.rectangles.push((
+                    Rect {
+                        x,
+                        y,
+                        w: width,
+                        h: v.scale.max(1.),
+                    },
+                    c.colors.border,
+                ));
+                y += 7. * v.scale;
+                (true, gap)
+            }
+            Body::Text(spans) => {
+                let size = match block.heading {
+                    1 => 1.9,
+                    2 => 1.55,
+                    3 => 1.28,
+                    4 => 1.13,
+                    5 => 1.04,
+                    _ => 1.,
+                };
+                if block.heading > 0 && ix > 0 {
+                    y += 3. * v.scale;
+                }
+                let pad = if block.code { 9. * v.scale } else { 0. };
+                let text = shaper.text(
+                    spans,
+                    x + pad,
+                    y + pad,
+                    (width - 2. * pad).max(1.),
+                    if block.code { 0.90 } else { size },
+                    Align::Start,
+                );
+                if block.code {
+                    region.rectangles.push((
+                        Rect {
+                            x,
+                            y,
+                            w: width,
+                            h: text.height + 2. * pad,
+                        },
+                        c.colors.code,
+                    ));
+                }
+                if !block.marker.is_empty() {
+                    let mark_x = (x - 35. * v.scale).max(v.x);
+                    let span = Span {
+                        text: block.marker.clone(),
+                        ink: Ink::default(),
+                    };
+                    region.texts.push(shaper.text(
+                        &[span],
+                        mark_x,
+                        y,
+                        (x - mark_x - 6. * v.scale).max(1.),
+                        0.82,
+                        Align::End,
+                    ));
+                }
+                y += text.height + 2. * pad;
+                region.texts.push(text);
+                let after = if self.format == Format::Plain {
+                    0.
+                } else if block.depth > 0 {
+                    gap * 0.45
+                } else {
+                    gap
+                };
+                (true, after)
+            }
+            Body::Table(rows) => {
+                if l.row == 0 {
+                    l.columns = rows
+                        .iter()
+                        .map(|row| row.cells.iter().map(|cell| cell.colspan).sum())
+                        .max()
+                        .unwrap_or(1)
+                        .max(1);
+                }
+                y += shaper.table_row(&rows[l.row], &mut region, x, y, width, l.columns, l.row);
+                l.row += 1;
+                if l.row == rows.len() {
+                    l.row = 0;
+                    (true, gap)
+                } else {
+                    (false, 0.)
+                }
+            }
+        };
+        for depth in 0..block.quote {
+            let qx = v.x + f32::from(depth) * 10. * v.scale;
+            if qx >= x {
+                break;
+            }
+            region.rectangles.push((
+                Rect {
+                    x: qx,
+                    y: l.y,
+                    w: (2. * v.scale).max(1.),
+                    h: y - l.y + after.min(4. * v.scale),
+                },
+                c.colors.border,
+            ));
+        }
+        region.end = y;
+        l.regions.push(region);
+        l.y = y + after;
+        if advance {
+            l.block += 1;
+        }
+        true
+    }
+
+    pub fn draw(&mut self, pixels: &mut [u32]) {
+        let v = self.view;
+        let bottom = self.scroll + v.height as f32;
+        self.layout_to(bottom);
+        if self.layout.block == self.blocks.len() {
+            self.scroll = self.scroll.min(self.maximum());
+        }
+        let scroll = self.scroll.round();
+        let limit = scroll + v.height as f32;
+        let colors = &self.config.colors;
+        let mut frame = Frame {
+            pixels,
+            width: v.width as usize,
+            height: v.height as usize,
+        };
+        frame.pixels.fill(colors.background.0);
+        let l = &mut self.layout;
+        l.links.clear();
+        let first = l.regions.partition_point(|r| r.end < scroll);
+        for region in l.regions[first..].iter().take_while(|r| r.y < limit) {
+            for &(rect, color) in &region.rectangles {
+                frame.rect(
+                    Rect {
+                        y: rect.y - scroll,
+                        ..rect
+                    },
+                    color,
+                );
+            }
+            for text in &region.texts {
+                let ox = text.x.round();
+                let oy = (text.y - scroll).round();
+                for run in text.buffer.layout_runs() {
+                    let top = oy + run.line_top;
+                    if top + run.line_height < 0. {
+                        continue;
+                    }
+                    if top >= v.height as f32 {
+                        break;
+                    }
+                    for glyph in run.glyphs {
+                        let x = ox + glyph.x;
+                        let ink = &text.inks[glyph.metadata];
+                        let run_rect = Rect {
+                            x,
+                            y: top,
+                            w: glyph.w.min((text.clip.x + text.clip.w - x).max(0.)),
+                            h: run.line_height,
+                        };
+                        if run_rect.w <= 0. {
+                            continue;
+                        }
+                        let color = if ink.link.is_some() {
+                            colors.accent
+                        } else {
+                            colors.foreground
+                        };
+                        let baseline = (oy + run.line_y).round();
+                        let physical = glyph.physical((ox, baseline), 1.);
+                        let xmin = text.clip.x.floor() as i32;
+                        let xmax = (text.clip.x + text.clip.w).ceil() as i32;
+                        self.swash.with_pixels(
+                            &mut self.fonts,
+                            physical.cache_key,
+                            color.cosmic(),
+                            |dx, dy, pixel| {
+                                let x = physical.x + dx;
+                                if x >= xmin && x < xmax {
+                                    frame.blend(x, physical.y + dy, pixel);
+                                }
+                            },
+                        );
+                        if ink.strike {
+                            frame.rect(
+                                Rect {
+                                    y: baseline - glyph.font_size * 0.29,
+                                    h: v.scale.max(1.),
+                                    ..run_rect
+                                },
+                                color,
+                            );
+                        }
+                        if ink.underline || ink.link.is_some() {
+                            frame.rect(
+                                Rect {
+                                    y: baseline + v.scale,
+                                    h: v.scale.max(1.),
+                                    ..run_rect
+                                },
+                                color,
+                            );
+                        }
+                        if let Some(link) = &ink.link {
+                            l.links.push(Hover {
+                                area: run_rect,
+                                link: link.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if scroll > 0. || l.block < self.blocks.len() {
+            // A fixed-width thumb shows scroll state without forcing layout of the remaining input.
+            let track = v.height as f32 - 12.;
+            let known = (l.y + v.margin).max(v.height as f32);
+            let ratio = if l.block < self.blocks.len() {
+                (l.block + 1) as f32 / self.blocks.len().max(1) as f32
+            } else {
+                1.
+            };
+            let estimate = (known / ratio).max(known);
+            let thumb = (track * v.height as f32 / estimate).clamp(12., track.max(12.));
+            let progress = (scroll / (estimate - v.height as f32).max(1.)).clamp(0., 1.);
+            frame.rect(
+                Rect {
+                    x: v.width as f32 - 5.,
+                    y: 6. + (track - thumb) * progress,
+                    w: 2.,
+                    h: thumb,
+                },
+                colors.border,
+            );
+        }
+    }
+}
+
+struct Shaper<'a> {
+    fonts: &'a mut FontSystem,
+    config: &'a Config,
+    scale: f32,
+}
+
+impl Shaper<'_> {
+    fn text(
+        &mut self,
+        spans: &[Span],
+        x: f32,
+        y: f32,
+        width: f32,
+        multiplier: f32,
+        align: Align,
+    ) -> Text {
+        let font_size = self.config.typography.font_size * self.scale * multiplier;
+        let line_height = (font_size * self.config.spacing.line_height).ceil();
+        let mut buffer = Buffer::new(self.fonts, Metrics::new(font_size, line_height));
+        buffer.set_size(self.fonts, Some(width), None);
+        let spacing = self.config.typography.letter_spacing;
+        let attrs = Attrs::new().letter_spacing(spacing);
+        let spans_iter = spans.iter().enumerate().map(|(i, s)| {
+            (
+                s.text.as_str(),
+                attrs
+                    .clone()
+                    .metadata(i + 1)
+                    .family(if s.ink.mono {
+                        Family::Monospace
+                    } else {
+                        Family::SansSerif
+                    })
+                    .style(if s.ink.italic {
+                        Style::Italic
+                    } else {
+                        Style::Normal
+                    })
+                    .weight(if s.ink.bold {
+                        Weight::BOLD
+                    } else {
+                        Weight::NORMAL
+                    }),
+            )
+        });
+        let align = match align {
+            Align::Start => None,
+            Align::Center => Some(cosmic_text::Align::Center),
+            Align::End => Some(cosmic_text::Align::Right),
+        };
+        buffer.set_rich_text(self.fonts, spans_iter, &attrs, Shaping::Advanced, align);
+        let height = buffer
+            .layout_runs()
+            .last()
+            .map_or(line_height, |r| r.line_top + r.line_height);
+        let mut inks = Vec::with_capacity(spans.len() + 1);
+        inks.push(Ink::default());
+        inks.extend(spans.iter().map(|span| span.ink.clone()));
+        Text {
+            buffer,
+            x,
+            y,
+            height,
+            inks,
+            clip: Rect {
+                x,
+                y,
+                w: width,
+                h: height,
+            },
+        }
+    }
+
+    fn table_row(
+        &mut self,
+        row: &TableRow,
+        region: &mut Region,
+        x: f32,
+        y: f32,
+        width: f32,
+        columns: usize,
+        index: usize,
+    ) -> f32 {
+        let colors = &self.config.colors;
+        let each = width / columns as f32;
+        let pad = (8. * self.scale).min(each / 4.);
+        let border = self.scale.max(1.);
+        let mut cell_x = x;
+        let mut height: f32 = 0.;
+        let mut edges = vec![x];
+        for cell in &row.cells {
+            let w = each * cell.colspan as f32;
+            let text = self.text(
+                &cell.spans,
+                cell_x + pad,
+                y + pad,
+                (w - 2. * pad).max(1.),
+                0.93,
+                cell.align,
+            );
+            height = height.max(text.height + 2. * pad);
+            region.texts.push(text);
+            cell_x += w;
+            edges.push(cell_x.min(x + width - border));
+        }
+        if cell_x < x + width - border {
+            edges.push(x + width - border);
+        }
+        if row.header || index % 2 == 1 {
+            region.rectangles.push((
+                Rect {
+                    x,
+                    y,
+                    w: width,
+                    h: height,
+                },
+                colors.code,
+            ));
+        }
+        for x in edges {
+            region.rectangles.push((
+                Rect {
+                    x,
+                    y,
+                    w: border,
+                    h: height,
+                },
+                colors.border,
+            ));
+        }
+        if index == 0 {
+            region.rectangles.push((
+                Rect {
+                    x,
+                    y,
+                    w: width,
+                    h: border,
+                },
+                colors.border,
+            ));
+        }
+        region.rectangles.push((
+            Rect {
+                x,
+                y: y + height - border,
+                w: width,
+                h: border,
+            },
+            colors.border,
+        ));
+        height
+    }
+}
+
+struct Frame<'a> {
+    pixels: &'a mut [u32],
+    width: usize,
+    height: usize,
+}
+
+impl Frame<'_> {
+    fn rect(&mut self, r: Rect, color: Rgb) {
+        let left = (r.x.floor() as usize).min(self.width);
+        let right = ((r.x + r.w).ceil() as usize).min(self.width);
+        let top = (r.y.floor() as usize).min(self.height);
+        let bottom = ((r.y + r.h).ceil() as usize).min(self.height);
+        for line in top..bottom {
+            self.pixels[line * self.width + left..line * self.width + right].fill(color.0);
+        }
+    }
+
+    #[inline]
+    fn blend(&mut self, x: i32, y: i32, source: Color) {
+        if (x as usize) >= self.width || (y as usize) >= self.height {
+            return;
+        }
+        let pixel = &mut self.pixels[y as usize * self.width + x as usize];
+        let source = source.0;
+        let a = source >> 24;
+        if a == 0 {
+            return;
+        }
+        if a == 255 {
+            *pixel = source & 0xffffff;
+            return;
+        }
+        // Packed red/blue multiply without cross-channel carries.
+        let inv = 255 - a;
+        let rb = ((source & 0x00ff00ff) * a + (*pixel & 0x00ff00ff) * inv + 0x00800080) >> 8;
+        let g = ((source & 0x0000ff00) * a + (*pixel & 0x0000ff00) * inv + 0x00008000) >> 8;
+        *pixel = (rb & 0x00ff00ff) | (g & 0x0000ff00);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paints_document_without_laying_out_all_input() {
+        let text = format!("# Heading\n\n{}", "A later paragraph.\n\n".repeat(1000));
+        let config = Config::default();
+        let bg = config.colors.background.0;
+        let fg = config.colors.foreground.0;
+        let mut view = Renderer::new(
+            config,
+            Format::Markdown,
+            crate::document::parse(&text, Format::Markdown),
+        )
+        .unwrap();
+        view.resize(640, 480, 1.0);
+        let mut pixels = vec![0; 640 * 480];
+        view.draw(&mut pixels);
+        assert_eq!(pixels[0], bg);
+        assert!(pixels.contains(&fg));
+        assert!(view.layout.block < 40);
+        view.end();
+        assert_eq!(view.layout.block, view.blocks.len());
+        view.draw(&mut pixels);
+        assert!(pixels.contains(&fg));
+    }
+}
