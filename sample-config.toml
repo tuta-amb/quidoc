@@ -25,7 +25,7 @@ selection = "#b9d4fa"
 margin = 32.0
 paragraph_gap = 11.0
 line_height = 1.42
-measure = 720.0
+measure = 720.0         # Maximum text-column width in logical pixels at 100% zoom.
 
 [typography]
 family = "Atkinson Hyperlegible Next"

@@ -33,7 +33,7 @@ Drag to select text, double-click to select a word, and press `Ctrl-C` to copy. 
 
 ## Style and custom fonts
 
-Copy [sample-config.toml](sample-config.toml) to `$XDG_CONFIG_HOME/quidoc/config.toml` (default: `~/.config/quidoc/config.toml`) or `%APPDATA%\quidoc\config.toml` on Windows. `--config FILE` and `QUIDOC_CONFIG` override the path. Sections and settings you omit keep their defaults. Colors take `#rrggbb`; lengths are logical pixels, `line_height` is a font-size multiplier, and `letter_spacing` is in em.
+Copy [sample-config.toml](sample-config.toml) to `$XDG_CONFIG_HOME/quidoc/config.toml` (default: `~/.config/quidoc/config.toml`) or `%APPDATA%\quidoc\config.toml` on Windows. `--config FILE` and `QUIDOC_CONFIG` override the path. Sections and settings you omit keep their defaults. Colors take `#rrggbb`; lengths are logical pixels, `line_height` is a font-size multiplier, and `letter_spacing` is in em. Set `[spacing] measure = 900.0` to give the text column a maximum width of 900 logical pixels at 100% zoom (default: 720). Narrower windows still constrain the column.
 
 For example, to use local copies of all four IBM Plex Sans faces:
 
