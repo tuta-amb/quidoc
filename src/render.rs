@@ -5,7 +5,7 @@ use crate::{
 };
 use cosmic_text::{
     Attrs, BidiParagraphs, Buffer, Color, Family, FontSystem, Metrics, Shaping, Style, SwashCache,
-    Weight, fontdb,
+    SwashContent, SwashImage, Weight, fontdb,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -640,12 +640,12 @@ impl Renderer {
 
     pub fn next_images(&mut self) -> Vec<(usize, String)> {
         let mut jobs = Vec::new();
-        for region in &self.layout.regions {
-            if self.pending_images >= 3 || region.y >= self.scroll + self.viewport() {
+        let regions = &self.layout.regions;
+        let first = regions.partition_point(|region| region.end < self.scroll);
+        let bottom = self.scroll + self.viewport();
+        for region in &regions[first..] {
+            if self.pending_images >= 3 || region.y >= bottom {
                 break;
-            }
-            if region.end < self.scroll {
-                continue;
             }
             if let Body::Image { source, .. } = &self.blocks[region.block].body
                 && self.requested_images.insert(region.block)
@@ -945,17 +945,11 @@ impl Renderer {
                         let physical = glyph.physical((ox, baseline), 1.);
                         let xmin = text.clip.x.floor() as i32;
                         let xmax = (text.clip.x + text.clip.w).ceil() as i32;
-                        self.swash.with_pixels(
-                            &mut self.fonts,
-                            physical.cache_key,
-                            color.cosmic(),
-                            |dx, dy, pixel| {
-                                let x = physical.x + dx;
-                                if x >= xmin && x < xmax {
-                                    frame.blend(x, physical.y + dy, pixel);
-                                }
-                            },
-                        );
+                        if let Some(image) =
+                            self.swash.get_image(&mut self.fonts, physical.cache_key)
+                        {
+                            frame.glyph(physical.x, physical.y, xmin, xmax, image, color);
+                        }
                         if run_rect.w <= 0. {
                             continue;
                         }
@@ -1079,14 +1073,16 @@ impl Renderer {
                 for glyph in run.glyphs {
                     let physical =
                         glyph.physical((text.x.round(), (text.y + run.line_y).round()), 1.);
-                    self.swash.with_pixels(
-                        &mut self.fonts,
-                        physical.cache_key,
-                        colors.foreground.cosmic(),
-                        |dx, dy, pixel| {
-                            frame.blend(physical.x + dx, physical.y + dy, pixel);
-                        },
-                    );
+                    if let Some(image) = self.swash.get_image(&mut self.fonts, physical.cache_key) {
+                        frame.glyph(
+                            physical.x,
+                            physical.y,
+                            0,
+                            v.width as i32,
+                            image,
+                            colors.foreground,
+                        );
+                    }
                 }
             }
         }
@@ -1112,11 +1108,11 @@ impl Shaper<'_> {
     ) -> Text {
         let font_size = self.config.typography.font_size * self.scale * multiplier;
         let line_height = (font_size * self.config.spacing.line_height).ceil();
-        let mut buffer = Buffer::new(self.fonts, Metrics::new(font_size, line_height));
+        let mut buffer = Buffer::new_empty(Metrics::new(font_size, line_height));
         buffer.set_size(self.fonts, Some(width), None);
         let spacing = self.config.typography.letter_spacing;
         let attrs = Attrs::new().letter_spacing(spacing);
-        let spans_iter = spans.iter().enumerate().map(|(i, s)| {
+        let span_attrs = |i, s: &Span| {
             let attrs = attrs
                 .clone()
                 .metadata(i + 1)
@@ -1140,14 +1136,33 @@ impl Shaper<'_> {
             } else {
                 attrs.metrics(Metrics::new(font_size * 0.70, line_height))
             };
-            (s.text.as_str(), attrs)
-        });
+            attrs
+        };
         let align = match align {
             Align::Start => None,
             Align::Center => Some(cosmic_text::Align::Center),
             Align::End => Some(cosmic_text::Align::Right),
         };
-        buffer.set_rich_text(self.fonts, spans_iter, &attrs, Shaping::Advanced, align);
+        if let [span] = spans
+            && align.is_none()
+            && !span.text.is_empty()
+            && span.text.bytes().all(|b| matches!(b, b' '..=b'~' | b'\t'))
+        {
+            // No paragraph boundaries or attribute ranges to resolve. Keep
+            // advanced shaping (including kerning) for this common case too.
+            buffer.set_text(
+                self.fonts,
+                &span.text,
+                &span_attrs(0, span),
+                Shaping::Advanced,
+            );
+        } else {
+            let runs = spans
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (s.text.as_str(), span_attrs(i, s)));
+            buffer.set_rich_text(self.fonts, runs, &attrs, Shaping::Advanced, align);
+        }
         let height = buffer
             .layout_runs()
             .last()
@@ -1282,13 +1297,56 @@ impl Frame<'_> {
         }
     }
 
-    #[inline]
-    fn blend(&mut self, x: i32, y: i32, source: Color) {
-        if (x as usize) >= self.width || (y as usize) >= self.height {
+    fn glyph(&mut self, x: i32, y: i32, xmin: i32, xmax: i32, image: &SwashImage, color: Rgb) {
+        let left = x + image.placement.left;
+        let top = y - image.placement.top;
+        let width = image.placement.width as usize;
+        let height = image.placement.height as i32;
+        let x0 = left.max(xmin).max(0);
+        let x1 = (left + width as i32).min(xmax).min(self.width as i32);
+        let y0 = top.max(0);
+        let y1 = (top + height).min(self.height as i32);
+        if x0 >= x1 || y0 >= y1 {
             return;
         }
-        let pixel = &mut self.pixels[y as usize * self.width + x as usize];
-        let source = source.0;
+        let count = (x1 - x0) as usize;
+        for y in y0..y1 {
+            let dst = y as usize * self.width + x0 as usize;
+            let dst = &mut self.pixels[dst..dst + count];
+            let src = (y - top) as usize * width + (x0 - left) as usize;
+            match image.content {
+                SwashContent::Mask => {
+                    for (pixel, &alpha) in dst.iter_mut().zip(&image.data[src..src + count]) {
+                        Self::blend_pixel(pixel, color.0 | (u32::from(alpha) << 24));
+                    }
+                }
+                SwashContent::Color => {
+                    for (pixel, rgba) in dst
+                        .iter_mut()
+                        .zip(image.data[src * 4..(src + count) * 4].chunks_exact(4))
+                    {
+                        let source = u32::from_be_bytes([rgba[3], rgba[0], rgba[1], rgba[2]]);
+                        Self::blend_pixel(pixel, source);
+                    }
+                }
+                // The previous SwashCache painter did not draw subpixel masks either.
+                SwashContent::SubpixelMask => return,
+            }
+        }
+    }
+
+    #[inline]
+    fn blend(&mut self, x: i32, y: i32, source: Color) {
+        if (x as usize) < self.width && (y as usize) < self.height {
+            Self::blend_pixel(
+                &mut self.pixels[y as usize * self.width + x as usize],
+                source.0,
+            );
+        }
+    }
+
+    #[inline]
+    fn blend_pixel(pixel: &mut u32, source: u32) {
         let a = source >> 24;
         if a == 0 {
             return;
@@ -1308,6 +1366,76 @@ impl Frame<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glyph_rows_preserve_mask_color_and_clipping() {
+        for content in [SwashContent::Mask, SwashContent::Color] {
+            let mut image = SwashImage::new();
+            image.content = content;
+            image.placement = cosmic_text::Placement {
+                left: -2,
+                top: 2,
+                width: 4,
+                height: 5,
+            };
+            let mask = [
+                0, 127, 255, 50, 60, 200, 0, 255, 250, 22, 255, 0, 0, 255, 180, 80, 70, 100, 130,
+                255,
+            ];
+            let ink = Rgb(0x0f769d);
+            image.data = if content == SwashContent::Mask {
+                mask.to_vec()
+            } else {
+                mask.iter()
+                    .flat_map(|&alpha| [32, 150, 200, alpha])
+                    .collect()
+            };
+            let mut expected = [0x458211; 9];
+            let mut actual = expected;
+            let mut frame = Frame {
+                pixels: &mut expected,
+                width: 3,
+                height: 3,
+            };
+            for y in 0..5 {
+                for x in 0..4 {
+                    let screen_x = x - 1;
+                    if !(1..2).contains(&screen_x) {
+                        continue;
+                    }
+                    let alpha = mask[(y * 4 + x) as usize];
+                    let color = if content == SwashContent::Mask {
+                        Color(ink.0 | (u32::from(alpha) << 24))
+                    } else {
+                        Color::rgba(32, 150, 200, alpha)
+                    };
+                    frame.blend(screen_x, y - 1, color);
+                }
+            }
+            Frame {
+                pixels: &mut actual,
+                width: 3,
+                height: 3,
+            }
+            .glyph(1, 1, 1, 2, &image, ink);
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn image_scan_queues_only_regions_on_screen_in_order() {
+        let input =
+            "![one](one.png)\n\n![two](two.png)\n\n![three](three.png)\n\n![four](four.png)";
+        let blocks = crate::document::parse(input, Format::Markdown, true, false);
+        let mut view = Renderer::new(Config::default(), Format::Markdown, blocks).unwrap();
+        view.resize(640, 180, 1.0);
+        view.layout_to(f32::INFINITY);
+        view.scroll = view.layout.regions[1].y;
+        assert_eq!(view.next_images(), vec![(1, "two.png".into())]);
+        assert!(view.next_images().is_empty());
+        view.scroll = view.layout.regions[3].y;
+        assert_eq!(view.next_images(), vec![(3, "four.png".into())]);
+    }
 
     #[test]
     fn selecting_words_and_a_drag_across_blocks_copies_rendered_text() {
@@ -1365,3 +1493,7 @@ mod tests {
         assert!(pixels.contains(&fg));
     }
 }
+
+#[cfg(test)]
+#[path = "../bench/renderer.rs"]
+mod benchmark;

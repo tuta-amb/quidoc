@@ -1,4 +1,3 @@
-use cosmic_text::Color;
 use serde::Deserialize;
 use std::{
     env, fs, io,
@@ -49,12 +48,6 @@ impl<'de> Deserialize<'de> for Rgb {
         u32::from_str_radix(s, 16)
             .map(Self)
             .map_err(serde::de::Error::custom)
-    }
-}
-
-impl Rgb {
-    pub fn cosmic(self) -> Color {
-        Color::rgb((self.0 >> 16) as u8, (self.0 >> 8) as u8, self.0 as u8)
     }
 }
 

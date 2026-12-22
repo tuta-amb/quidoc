@@ -8,8 +8,7 @@ import threading
 from pathlib import Path
 
 
-def main():
-    binary = Path(sys.argv[1]).resolve()
+def check_frame(binary, payload):
     signal = queue.SimpleQueue()
     with subprocess.Popen(
         [binary], stdin=subprocess.PIPE, stderr=subprocess.PIPE, env={**os.environ, "QUIDOC_TRACE": "1"},
@@ -24,7 +23,7 @@ def main():
 
         threading.Thread(target=observe, daemon=True).start()
         try:
-            process.stdin.write(b"# Native smoke test\n\nActual document frame.\n")
+            process.stdin.write(payload)
             process.stdin.close()
             if not signal.get(timeout=10):
                 raise RuntimeError(f"Viewer exited without presenting a frame (exit={process.poll()})")
@@ -35,4 +34,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    binary = Path(sys.argv[1]).resolve()
+    heading = b"# Native smoke test\n\n"
+    check_frame(binary, heading + b"Actual document frame.\n")
+    check_frame(binary, heading + b"Test the concurrent Markdown parse as well.\n\n" * 1500)

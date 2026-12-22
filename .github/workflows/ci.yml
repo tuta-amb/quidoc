@@ -35,6 +35,7 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends weston xvfb
           python3 bench/wayland.py --trials 1 --fixture gfm
+          python3 bench/wayland.py --trials 1 --fixture gfm-report
           python3 bench/wayland.py --trials 1 --fixture local-image
       - name: Check native Windows window and frame submission
         if: runner.os == 'Windows'

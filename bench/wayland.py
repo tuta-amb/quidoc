@@ -12,6 +12,7 @@ import ctypes as c
 import json
 import math
 import os
+import signal
 import statistics
 import struct
 import subprocess
@@ -24,6 +25,7 @@ from pathlib import Path
 
 WIDTH, HEIGHT = 1000, 740
 INK = (9, 59, 160)
+README = Path(__file__).resolve().parents[1] / "README.md"
 MARKDOWN = b"# Heading\n"
 LONG = b"""# Quidoc
 
@@ -63,17 +65,27 @@ FIXTURES = {
     "gfm-report": ("markdown", LONG + (b"A short paragraph about some command output.\n\n" * 2000)),
     "gfm-long-paragraph": ("markdown", MARKDOWN + b"\n" + b"word " * 10000 + b"\n"),
     "plain-log": ("plain", b"Heading\n" + b"Many lines of command output to read.\n" * 2000),
+    "html-report": ("html", b"<h1>Heading</h1>" + b"<p>HTML with <strong>bold</strong> text.</p>" * 2000),
+    "readme": ("markdown", README.read_bytes()),
     "local-image": ("markdown", b"# Local image\n\n![color sample](sample.png)\n"),
 }
 
 
-def stop(process):
-    if process.poll() is None:
+def stop(process, group=False):
+    if group:
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    elif process.poll() is None:
         process.terminate()
     try:
         process.wait(timeout=2)
     except subprocess.TimeoutExpired:
-        process.kill()
+        if group:
+            os.killpg(process.pid, signal.SIGKILL)
+        else:
+            process.kill()
         process.wait()
 
 
@@ -160,18 +172,26 @@ def color_png(rgb):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=Path("target/release/quidoc"))
+    parser.add_argument("--compare", type=Path, help="interleave trials with a second build")
+    parser.add_argument("--warmup", type=int, default=0, help="discard this many launches per build")
+    parser.add_argument("--profile", action="store_true", help="collect app-side startup checkpoints")
     parser.add_argument("--weston", default="weston")
     parser.add_argument("--trials", type=int, default=25)
     parser.add_argument("--fixture", choices=FIXTURES, default="heading")
     parser.add_argument("--custom-family")
     parser.add_argument("--font", type=Path, action="append", default=[])
+    parser.add_argument("--file-input", action="store_true", help="pass a named document instead of redirecting stdin")
     parser.add_argument("--snapshot", type=Path, help="save a screenshot of the first detected document frame")
     parser.add_argument("--evict-binary", action="store_true", help="advise the kernel to evict this executable only before each trial")
     args = parser.parse_args()
-    if args.trials < 1 or bool(args.custom_family) != bool(args.font):
-        parser.error("use a positive --trials; --custom-family and --font must be used together")
+    if args.trials < 1 or args.warmup < 0 or bool(args.custom_family) != bool(args.font):
+        parser.error("use positive --trials and nonnegative --warmup; --custom-family and --font must be used together")
     env = os.environ.copy()
-    executable = args.binary.resolve()
+    binaries = [args.binary.resolve()]
+    if args.compare:
+        binaries.append(args.compare.resolve())
+    if args.profile:
+        env["QUIDOC_PROFILE"] = "1"
     xvfb, display = start_display()
     env["DISPLAY"] = display
     try:
@@ -184,7 +204,7 @@ def main():
                     weston = subprocess.Popen([
                         args.weston, "--backend=x11-backend.so", "--shell=kiosk-shell.so", "--width=1000", "--height=740",
                         "--use-pixman", "--no-config", "--idle-time=0", "--socket=quidoc-bench",
-                    ], env=env, stdout=log, stderr=log)
+                    ], env=env, stdout=log, stderr=log, start_new_session=True)
                     try:
                         end = time.monotonic() + 5
                         while not (temporary / "quidoc-bench").is_socket():
@@ -201,12 +221,21 @@ def main():
                         fmt, payload = FIXTURES[args.fixture]
                         capture_ink, capture_height = INK, 85
                         flags = []
+                        if args.file_input:
+                            path = temporary / "document.txt"
+                            path.write_bytes(payload)
+                            flags.append(path)
                         if args.fixture == "local-image":
                             capture_ink, capture_height = (7, 144, 56), 160
                             (temporary / "sample.png").write_bytes(color_png(capture_ink))
 
-                        elapsed = []
-                        for i in range(args.trials):
+                        elapsed = [[] for _ in binaries]
+                        profiles = [[] for _ in binaries]
+                        order = [(i >= args.warmup, k)
+                                 for i in range(args.warmup + args.trials)
+                                 for k in (range(len(binaries)) if i % 2 == 0 else reversed(range(len(binaries))))]
+                        for record, k in order:
+                            executable = binaries[k]
                             deadline = time.monotonic() + 2
                             while screen.text_pixels(capture_ink, capture_height):
                                 if time.monotonic() > deadline:
@@ -217,7 +246,9 @@ def main():
                                     os.posix_fadvise(descriptor.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
                             # Small fixtures use a pre-filled pipe. Larger payloads
                             # use a file redirected to stdin to avoid producer timing.
-                            if len(payload) <= 4096:
+                            if args.file_input:
+                                source = open(os.devnull, "rb")
+                            elif len(payload) <= 4096:
                                 reader, writer = os.pipe()
                                 with os.fdopen(writer, "wb") as output:
                                     output.write(payload)
@@ -226,14 +257,15 @@ def main():
                                 source = tempfile.TemporaryFile(dir=temporary)
                                 source.write(payload)
                                 source.seek(0)
-                            with source:
+                            with source, tempfile.TemporaryFile() as stderr:
                                 t0 = time.perf_counter_ns()
-                                proc = subprocess.Popen([executable, "--config", config, "-f", fmt, *flags], env=env, stdin=source, cwd=temporary)
+                                proc = subprocess.Popen([executable, "--config", config, "-f", fmt, *flags], env=env, stdin=source, stderr=stderr if args.profile else None, cwd=temporary)
                                 try:
                                     while True:
                                         if screen.text_pixels(capture_ink, capture_height):
-                                            elapsed.append((time.perf_counter_ns() - t0) / 1e6)
-                                            if i == 0 and args.snapshot:
+                                            if record:
+                                                elapsed[k].append((time.perf_counter_ns() - t0) / 1e6)
+                                            if record and k == 0 and len(elapsed[0]) == 1 and args.snapshot:
                                                 from PIL import ImageGrab
                                                 ImageGrab.grab(bbox=(0, 0, WIDTH, HEIGHT), xdisplay=display).save(args.snapshot)
                                             break
@@ -242,12 +274,34 @@ def main():
                                         time.sleep(0.001)
                                 finally:
                                     stop(proc)
-                        ordered = sorted(elapsed)
-                        p95 = ordered[math.ceil(len(ordered) * 0.95) - 1]
-                        print(f"{args.fixture}: n={len(elapsed)}, first={elapsed[0]:.1f} ms, min={min(elapsed):.1f} ms, median={statistics.median(elapsed):.1f} ms, p95={p95:.1f} ms, max={max(elapsed):.1f} ms")
-                        print("samples (ms): " + ", ".join(f"{x:.1f}" for x in elapsed))
+                                if args.profile and record:
+                                    stderr.seek(0)
+                                    marks = {}
+                                    for line in stderr.read().decode(errors="replace").splitlines():
+                                        if line.startswith("quidoc profile "):
+                                            _, _, stage, ms = line.split()
+                                            marks[stage] = float(ms)
+                                    if "present" not in marks:
+                                        raise RuntimeError(f"{executable} did not report startup checkpoints")
+                                    profiles[k].append(marks)
+                        for executable, samples, marks in zip(binaries, elapsed, profiles):
+                            p95 = sorted(samples)[math.ceil(len(samples) * 0.95) - 1]
+                            print(f"{args.fixture} ({executable.name}): n={len(samples)}, first={samples[0]:.1f} ms, min={min(samples):.1f} ms, median={statistics.median(samples):.1f} ms, p95={p95:.1f} ms, max={max(samples):.1f} ms")
+                            print("samples (ms): " + ", ".join(f"{x:.1f}" for x in samples))
+                            for start, end in [(None, "input"), ("input", "config"), ("config", "parse"),
+                                               ("parse", "renderer"), ("renderer", "event_loop"),
+                                               ("event_loop", "window"), ("draw_start", "draw_end"),
+                                               (None, "present"), ("initial_parse_start", "initial_parse_end"),
+                                               ("surface", "initial_document"), ("full_parse_start", "full_parse_end")]:
+                                samples = [m[end] - (m[start] if start else 0) for m in marks
+                                           if end in m and (start is None or start in m)]
+                                if samples:
+                                    print(f"  {start or 'main'} → {end}: median {statistics.median(samples):.3f} ms (n={len(samples)})")
+                        if args.compare:
+                            deltas = [b - a for a, b in zip(*elapsed)]
+                            print(f"median paired delta (compare - binary): {statistics.median(deltas):+.2f} ms")
                     finally:
-                        stop(weston)
+                        stop(weston, group=True)
         finally:
             screen.close()
     finally:

@@ -2,6 +2,7 @@ mod clipboard;
 mod config;
 mod document;
 mod media;
+mod profile;
 mod render;
 mod search;
 
@@ -19,6 +20,7 @@ use std::{
     process::ExitCode,
     rc::Rc,
     sync::{Arc, mpsc},
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 use winit::{
@@ -36,6 +38,7 @@ Scroll using wheel, arrows, j/k, Space, Page Up/Down, or Home/End.\n\
 Find text with Ctrl-F or /, then Enter / Shift-Enter. Ctrl-R toggles regex in Find.\n\
 Use +, -, or 0 to zoom, and q or Escape to close.";
 const MAX_INPUT: u64 = 16 * 1024 * 1024;
+const PARALLEL_PARSE_FROM: usize = 32 * 1024;
 const PREVIEW_FROM: usize = 384 * 1024;
 
 #[derive(Debug, Default)]
@@ -143,7 +146,11 @@ fn read_input(args: &Args) -> Result<(String, String), String> {
     if bytes.len() as u64 > MAX_INPUT {
         return Err("input exceeds the 16 MiB limit".into());
     }
-    let input = if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
+    Ok((decode_input(bytes), title))
+}
+
+fn decode_input(mut bytes: Vec<u8>) -> String {
+    if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
         let little_endian = bytes[0] == 0xff;
         let words = bytes[2..].chunks(2).map(|chunk| match chunk {
             [a, b] if little_endian => u16::from_le_bytes([*a, *b]),
@@ -154,10 +161,12 @@ fn read_input(args: &Args) -> Result<(String, String), String> {
             .map(|ch| ch.unwrap_or(char::REPLACEMENT_CHARACTER))
             .collect()
     } else {
-        let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
-        String::from_utf8_lossy(bytes).into_owned()
-    };
-    Ok((input, title))
+        if bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
+            bytes.drain(..3);
+        }
+        String::from_utf8(bytes)
+            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
+    }
 }
 
 enum AppEvent {
@@ -189,6 +198,7 @@ struct Viewer {
     cursor: Option<(f32, f32)>,
     modifiers: ModifiersState,
     pointer_down: Option<PointerDown>,
+    initial_document: Option<JoinHandle<Vec<document::Block>>>,
     full_document: Option<(String, Format, bool, bool)>,
     loading: bool,
     search_worker: Option<mpsc::Sender<search::PatternJob>>,
@@ -200,7 +210,9 @@ impl Viewer {
         if let Some((input, format, local, web)) = self.full_document.take() {
             let proxy = self.proxy.clone();
             std::thread::spawn(move || {
+                profile::mark("full_parse_start");
                 let blocks = document::parse(&input, format, local, web);
+                profile::mark("full_parse_end");
                 let _ = proxy.send_event(AppEvent::Document(blocks));
             });
         }
@@ -295,12 +307,19 @@ impl ApplicationHandler<AppEvent> for Viewer {
         };
         let show = || -> Result<_, Box<dyn std::error::Error>> {
             let window = Rc::new(event_loop.create_window(attributes)?);
+            profile::mark("window");
             let context = Context::new(window.clone())?;
             let surface = Surface::new(&context, window.clone())?;
+            profile::mark("surface");
             Ok((window, surface))
         };
         match show() {
             Ok((window, surface)) => {
+                if let Some(document) = self.initial_document.take() {
+                    let blocks = document.join().expect("document parser panicked");
+                    self.renderer.replace_document(blocks);
+                    profile::mark("initial_document");
+                }
                 window.request_redraw();
                 self.window = Some(window);
                 self.surface = Some(surface);
@@ -336,7 +355,13 @@ impl ApplicationHandler<AppEvent> for Viewer {
                 let result = (|| {
                     surface.resize(width, height)?;
                     let mut buffer = surface.buffer_mut()?;
+                    if !self.first_frame {
+                        profile::mark("draw_start");
+                    }
                     working = self.renderer.draw(&mut buffer);
+                    if !self.first_frame {
+                        profile::mark("draw_end");
+                    }
                     window.pre_present_notify();
                     buffer.present()
                 })();
@@ -346,6 +371,7 @@ impl ApplicationHandler<AppEvent> for Viewer {
                 } else {
                     if !self.first_frame {
                         self.first_frame = true;
+                        profile::mark("present");
                         if env::var_os("QUIDOC_TRACE").is_some() {
                             eprintln!("quidoc: submitted first document frame");
                         }
@@ -612,8 +638,11 @@ fn run() -> Result<(), String> {
         }
         Action::Show(args) => args,
     };
+    profile::mark("cli");
     let (input, title) = read_input(&args)?;
+    profile::mark("input");
     let config = Config::load(args.config.as_deref())?;
+    profile::mark("config");
     let size = (config.window.width, config.window.height);
     let image_root = if args.local_images.unwrap_or(config.local_images) {
         let base = args
@@ -629,6 +658,7 @@ fn run() -> Result<(), String> {
     };
     let web = args.web_images || config.web_images;
     let local = image_root.is_some();
+    let mut initial_document = None;
     let (blocks, full_document) = if input.len() >= PREVIEW_FROM {
         let mut end = 8192;
         while !input.is_char_boundary(end) {
@@ -642,13 +672,27 @@ fn run() -> Result<(), String> {
         let end = document::grapheme_cut(&input, end);
         let blocks = document::parse(&input[..end], args.format, false, false);
         (blocks, Some((input, args.format, local, web)))
+    } else if input.len() >= PARALLEL_PARSE_FROM && args.format != Format::Plain {
+        // Overlap parsing with the native window's initial configure round trip.
+        // Join before the first paint so these documents still open in one frame.
+        let format = args.format;
+        initial_document = Some(std::thread::spawn(move || {
+            profile::mark("initial_parse_start");
+            let blocks = document::parse(&input, format, local, web);
+            profile::mark("initial_parse_end");
+            blocks
+        }));
+        (Vec::new(), None)
     } else {
         (document::parse(&input, args.format, local, web), None)
     };
+    profile::mark("parse");
     let renderer = Renderer::new(config, args.format, blocks)?;
+    profile::mark("renderer");
     let event_loop = EventLoop::<AppEvent>::with_user_event()
         .build()
         .map_err(|e| format!("could not initialize the display: {e}"))?;
+    profile::mark("event_loop");
     let mut app = Viewer {
         title,
         window: None,
@@ -664,6 +708,7 @@ fn run() -> Result<(), String> {
         modifiers: ModifiersState::empty(),
         pointer_down: None,
         loading: full_document.is_some(),
+        initial_document,
         full_document,
         last_click: None,
         search_worker: None,
@@ -676,6 +721,7 @@ fn run() -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
+    profile::init();
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -690,6 +736,15 @@ mod tests {
     use super::*;
     fn args(list: &[&str]) -> Result<Action, String> {
         cli(list.iter().map(OsString::from))
+    }
+
+    #[test]
+    fn input_decodes_utf8_and_utf16_without_leaking_the_bom() {
+        assert_eq!(decode_input(b"hello".to_vec()), "hello");
+        assert_eq!(decode_input(b"\xef\xbb\xbfhello".to_vec()), "hello");
+        assert_eq!(decode_input(b"a\xffb".to_vec()), "a�b");
+        assert_eq!(decode_input(vec![0xff, 0xfe, b'a', 0, 0]), "a�");
+        assert_eq!(decode_input(vec![0xfe, 0xff, 0, b'a']), "a");
     }
 
     #[test]
