@@ -46,7 +46,11 @@ jobs:
           cp '${{ matrix.binary }}' dist/
           cp LICENSE dist/
           cp fonts/OFL-Atkinson.txt fonts/OFL-Mono.txt dist/licenses/
-          python3 scripts/dependency-notices.py dist/licenses/dependencies
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            python scripts/dependency-notices.py dist/licenses/dependencies
+          else
+            python3 scripts/dependency-notices.py dist/licenses/dependencies
+          fi
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: quidoc-${{ matrix.label }}
