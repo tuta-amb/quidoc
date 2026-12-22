@@ -595,9 +595,43 @@ impl Builder {
     }
 }
 
+/// Find a whole extended-grapheme cut at or before the preferred byte offset.
+/// The slice starts at a known boundary. The only oversize chunk is a single
+/// grapheme larger than the budget, which must stay intact.
+pub fn grapheme_cut(text: &str, mut preferred: usize) -> usize {
+    if preferred >= text.len() {
+        return text.len();
+    }
+    while !text.is_char_boundary(preferred) {
+        preferred -= 1;
+    }
+    if preferred > 0 {
+        let bytes = text.as_bytes();
+        if bytes[preferred - 1].is_ascii()
+            && bytes[preferred].is_ascii()
+            && (bytes[preferred - 1], bytes[preferred]) != (b'\r', b'\n')
+        {
+            return preferred;
+        }
+        let mut cursor = unicode_segmentation::GraphemeCursor::new(preferred, text.len(), true);
+        if cursor.is_boundary(text, 0).expect("complete text") {
+            return preferred;
+        }
+        if let Some(cut) = cursor.prev_boundary(text, 0).expect("complete text")
+            && cut > 0
+        {
+            return cut;
+        }
+    }
+    unicode_segmentation::GraphemeCursor::new(0, text.len(), true)
+        .next_boundary(text, 0)
+        .expect("complete text")
+        .unwrap_or(0)
+}
+
 /// Text shaping is eager within a bidi paragraph. Bound exceptional text blocks so
 /// a 50 KB paragraph or a pasted single-line log cannot delay the first viewport.
-/// Carry the same spans and styles forward without removing any source characters.
+/// Carry text and style spans forward, splitting only at grapheme boundaries.
 fn chunk_long_blocks(blocks: Vec<Block>) -> Vec<Block> {
     const BUDGET: usize = 4096;
     let mut output = Vec::with_capacity(blocks.len());
@@ -636,6 +670,7 @@ fn chunk_long_blocks(blocks: Vec<Block>) -> Vec<Block> {
                     end = start + cut;
                 }
             }
+            let end = start + grapheme_cut(&text[start..], end - start);
             let mut remaining = end - start;
             let mut chunk = Vec::new();
             while remaining > 0 {
@@ -879,6 +914,73 @@ mod tests {
             reconstructed.extend(spans.into_iter().map(|span| span.text));
         }
         assert_eq!(reconstructed, text);
+    }
+
+    #[test]
+    fn chunk_cuts_do_not_split_graphemes_even_across_style_spans() {
+        use unicode_segmentation::UnicodeSegmentation;
+        for cluster in [
+            "a\u{301}\u{308}",
+            "👩‍👩‍👦",
+            "🇮🇸",
+            "한",
+            "क्‍ष",
+            "\r\n",
+            " \u{301}",
+        ] {
+            for before_cut in 1..cluster.len() {
+                let prefix = "x".repeat(4096 - before_cut);
+                let text = format!("{prefix}{cluster}{}", "x".repeat(405));
+                let first = cluster.chars().next().unwrap().len_utf8();
+                let split = prefix.len() + first;
+                let blocks = chunk_long_blocks(vec![Block {
+                    body: Body::Text(vec![
+                        Span {
+                            text: text[..split].into(),
+                            ink: Ink::default(),
+                        },
+                        Span {
+                            text: text[split..].into(),
+                            ink: Ink {
+                                bold: true,
+                                ..Ink::default()
+                            },
+                        },
+                    ]),
+                    heading: 0,
+                    code: cluster == "\r\n",
+                    continued: false,
+                    continues: false,
+                    depth: 0,
+                    quote: 0,
+                    marker: String::new(),
+                    anchors: Vec::new(),
+                }]);
+                let mut cut = 0;
+                for block in &blocks {
+                    let Body::Text(spans) = &block.body else {
+                        panic!()
+                    };
+                    for span in spans {
+                        assert_eq!(span.ink.bold, cut >= split);
+                        cut += span.text.len();
+                    }
+                    assert!(
+                        cut == text.len() || text.grapheme_indices(true).any(|(i, _)| i == cut)
+                    );
+                }
+                assert_eq!(cut, text.len());
+            }
+        }
+    }
+
+    #[test]
+    fn oversize_grapheme_stays_intact() {
+        let cluster = format!("a{}", "\u{301}".repeat(5000));
+        let text = format!("{cluster}next");
+        assert_eq!(grapheme_cut(&text, 4096), cluster.len());
+        assert_eq!(grapheme_cut("🇮🇸🇺🇸", 4), 8);
+        assert_eq!(grapheme_cut("a하z", 3), 1);
     }
 
     #[test]

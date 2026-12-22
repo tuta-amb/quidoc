@@ -571,6 +571,7 @@ fn run() -> Result<(), String> {
             .rfind("\n\n")
             .filter(|&i| i >= 4096)
             .map_or(end, |i| i + 2);
+        let end = document::grapheme_cut(&input, end);
         let blocks = document::parse(&input[..end], args.format, false, false);
         (blocks, Some((input, args.format, local, web)))
     } else {

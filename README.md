@@ -54,7 +54,7 @@ Set `family` to the name inside the font files, not the basename. Use the platfo
 
 ## Performance
 
-The goal is under 50 ms from spawn to text pixels, with 100 ms as the upper target for quick input. Quit between runs: there is no warm process. Winit creates the native window; softbuffer presents a CPU-rendered surface (Wayland SHM and Win32), Comrak parses Markdown, and cosmic-text shapes and rasterizes glyphs. The default font files are embedded; only the first part of the document is laid out initially. Very long paragraphs are shaped in chunks, which can change wrapping at chunk boundaries. The operating system can still cache the binary and font files across runs.
+The goal is under 50 ms from spawn to text pixels, with 100 ms as the upper target for quick input. Quit between runs: there is no warm process. Winit creates the native window; softbuffer presents a CPU-rendered surface (Wayland SHM and Win32), Comrak parses Markdown, and cosmic-text shapes and rasterizes glyphs. The default font files are embedded; only the first part of the document is laid out initially. Very long paragraphs are shaped in chunks. Grapheme clusters stay intact, but wrapping and bidirectional context can change at chunk boundaries. The operating system can still cache the binary and font files across runs.
 
 See [bench/README.md](bench/README.md) for a reproducible pixel test and results. These are not hard real-time guarantees for a busy OS, a different compositor, an uncached machine boot, slow input, or arbitrarily large documents.
 
