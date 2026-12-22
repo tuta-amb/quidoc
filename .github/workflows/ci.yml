@@ -4,6 +4,9 @@ on:
   pull_request:
 permissions:
   contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   build:
     strategy:
@@ -26,8 +29,25 @@ jobs:
       - run: cargo +stable test --locked
       - run: cargo +stable build --release --locked
       - run: ./${{ matrix.binary }} --version
+      - name: Check actual Wayland pixels
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends weston xvfb
+          python3 bench/wayland.py --trials 1 --fixture gfm
+          python3 bench/wayland.py --trials 1 --fixture local-image
+      - name: Check native Windows window and frame submission
+        if: runner.os == 'Windows'
+        run: python bench/native_smoke.py ${{ matrix.binary }}
+      - name: Package executable with its license and font notices
+        shell: bash
+        run: |
+          mkdir -p dist/licenses
+          cp '${{ matrix.binary }}' dist/
+          cp LICENSE dist/
+          cp fonts/OFL-Atkinson.txt fonts/OFL-Mono.txt dist/licenses/
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: quidoc-${{ matrix.label }}
-          path: ${{ matrix.binary }}
+          path: dist/
           if-no-files-found: error
