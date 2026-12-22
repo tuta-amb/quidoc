@@ -182,10 +182,10 @@ impl Viewer {
             let proxy = self.proxy.clone();
             std::thread::spawn(move || {
                 while let Ok((block, source)) = receive.recv() {
-                    if let Some(image) = media::load(&root, &source) {
-                        if proxy.send_event((block, image)).is_err() {
-                            break;
-                        }
+                    if let Some(image) = media::load(&root, &source)
+                        && proxy.send_event((block, image)).is_err()
+                    {
+                        break;
                     }
                 }
             });
