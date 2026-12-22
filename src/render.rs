@@ -307,7 +307,10 @@ impl Renderer {
                     let mark_x = (x - 35. * v.scale).max(v.x);
                     let span = Span {
                         text: block.marker.clone(),
-                        ink: Ink::default(),
+                        ink: Ink {
+                            muted: true,
+                            ..Ink::default()
+                        },
                     };
                     region.texts.push(shaper.text(
                         &[span],
@@ -340,6 +343,7 @@ impl Renderer {
                         text: format!("[{alt}]"),
                         ink: Ink {
                             italic: true,
+                            muted: true,
                             ..Ink::default()
                         },
                     };
@@ -358,7 +362,7 @@ impl Renderer {
                         .unwrap_or(1)
                         .max(1);
                 }
-                y += shaper.table_row(&rows[l.row], &mut region, x, y, width, l.columns, l.row);
+                y += shaper.table_row(&rows[l.row], &mut region, (x, y, width), l.columns, l.row);
                 l.row += 1;
                 if l.row == rows.len() {
                     l.row = 0;
@@ -401,10 +405,10 @@ impl Renderer {
             if region.end < self.scroll {
                 continue;
             }
-            if let Body::Image { source, .. } = &self.blocks[region.block].body {
-                if self.requested_images.insert(region.block) {
-                    jobs.push((region.block, source.clone()));
-                }
+            if let Body::Image { source, .. } = &self.blocks[region.block].body
+                && self.requested_images.insert(region.block)
+            {
+                jobs.push((region.block, source.clone()));
             }
         }
         jobs
@@ -482,6 +486,8 @@ impl Renderer {
                         }
                         let color = if ink.link.is_some() {
                             colors.accent
+                        } else if ink.muted {
+                            colors.muted
                         } else {
                             colors.foreground
                         };
@@ -632,12 +638,11 @@ impl Shaper<'_> {
         &mut self,
         row: &TableRow,
         region: &mut Region,
-        x: f32,
-        y: f32,
-        width: f32,
+        position: (f32, f32, f32),
         columns: usize,
         index: usize,
     ) -> f32 {
+        let (x, y, width) = position;
         let colors = &self.config.colors;
         let each = width / columns as f32;
         let pad = (8. * self.scale).min(each / 4.);

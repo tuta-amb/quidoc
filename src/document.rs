@@ -17,6 +17,7 @@ pub struct Ink {
     pub strike: bool,
     pub underline: bool,
     pub mono: bool,
+    pub muted: bool,
     pub link: Option<Arc<str>>,
 }
 
@@ -69,7 +70,7 @@ pub struct Block {
 #[derive(Default)]
 struct Flow {
     spans: Vec<Span>,
-    space: bool,
+    space: Option<Ink>,
 }
 
 impl Flow {
@@ -88,21 +89,22 @@ impl Flow {
     }
 
     fn text(&mut self, s: &str, ink: &Ink) {
-        for run in s.split_inclusive(|c| matches!(c, ' ' | '\n' | '\r' | '\t' | '\x0c')) {
+        for run in s.split_inclusive([' ', '\n', '\r', '\t', '\x0c']) {
             let text = run.trim_end_matches([' ', '\n', '\r', '\t', '\x0c']);
             if !text.is_empty() {
-                if self.space
+                if let Some(space) = self.space.take()
                     && self
                         .spans
                         .last()
                         .is_some_and(|span| !span.text.ends_with('\n'))
                 {
-                    self.push(" ", ink);
+                    self.push(" ", &space);
                 }
                 self.push(text, ink);
-                self.space = false;
             }
-            self.space |= text.len() != run.len();
+            if text.len() != run.len() && self.space.is_none() {
+                self.space = Some(ink.clone());
+            }
         }
     }
 }
@@ -189,7 +191,7 @@ impl Builder {
             let flow = std::mem::take(&mut self.flow);
             self.emit(Body::Text(flow.spans), false);
         } else {
-            self.flow.space = false;
+            self.flow.space = None;
         }
     }
 
@@ -267,7 +269,7 @@ impl Builder {
         }
         match tag {
             "br" => {
-                self.flow.space = false;
+                self.flow.space = None;
                 self.flow.push("\n", ink);
             }
             "hr" => {
@@ -382,6 +384,7 @@ impl Builder {
                         &format!("[{alt}]"),
                         &Ink {
                             link: ink.link.clone().or_else(|| link_target(source)),
+                            muted: true,
                             ..ink.clone()
                         },
                     );
@@ -584,7 +587,11 @@ mod tests {
         let Body::Text(spans) = &blocks[0].body else {
             panic!()
         };
-        assert!(spans[1].ink.italic);
+        assert!(
+            spans
+                .iter()
+                .any(|span| span.ink.italic && span.text == "world")
+        );
         let Body::Text(spans) = &blocks[1].body else {
             panic!()
         };
