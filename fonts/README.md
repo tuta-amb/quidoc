@@ -1,0 +1,3 @@
+# Bundled fonts
+
+`regular.ttf`, `bold.ttf`, `italic.ttf`, and `bold-italic.ttf` are static instances of [Atkinson Hyperlegible Next](https://github.com/googlefonts/atkinson-hyperlegible-next). `mono.ttf` is a static instance of [Atkinson Hyperlegible Mono](https://github.com/googlefonts/atkinson-hyperlegible-mono). Sources: the respective `ofl/atkinsonhyperlegiblenext` and `ofl/atkinsonhyperlegiblemono` directories in [google/fonts](https://github.com/google/fonts). Instanced at 400 or 700 with FontTools, with no outlines otherwise changed. See the two SIL Open Font License files in this directory.

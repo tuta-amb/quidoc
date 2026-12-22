@@ -1,0 +1,18 @@
+[package]
+name = "quidoc"
+version = "0.1.0"
+edition = "2024"
+description = "A fast, proportional text and Markdown viewer for Wayland and Windows"
+
+[dependencies]
+comrak = { version = "0.41", default-features = false }
+cosmic-text = "0.14"
+softbuffer = { version = "0.4", default-features = false, features = ["wayland", "wayland-dlopen"] }
+serde = { version = "1", features = ["derive"] }
+toml = "0.9"
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "wayland", "wayland-dlopen", "wayland-csd-adwaita-notitle"] }
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+strip = true
