@@ -177,6 +177,15 @@ impl Renderer {
         })
     }
 
+    pub fn replace_document(&mut self, blocks: Vec<Block>) {
+        self.blocks = blocks;
+        self.layout = Layout {
+            y: self.view.margin,
+            ..Layout::default()
+        };
+        self.selection = None;
+    }
+
     fn reset(&mut self) {
         self.layout = Layout {
             y: self.view.margin,

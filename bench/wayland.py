@@ -59,6 +59,7 @@ FIXTURES = {
     "plain": ("plain", b"Heading\n\n  Readable indented command output.\n"),
     "html": ("html", b"<h1>Heading</h1><p>Plain <strong>HTML</strong> via stdin.</p>"),
     "gfm-repeat": ("markdown", b"## Section\n\n" * 2000),
+    "gfm-large": ("markdown", LONG + (b"A short paragraph about some command output.\n\n" * 90000)),
     "gfm-report": ("markdown", LONG + (b"A short paragraph about some command output.\n\n" * 2000)),
     "gfm-long-paragraph": ("markdown", MARKDOWN + b"\n" + b"word " * 10000 + b"\n"),
     "plain-log": ("plain", b"Heading\n" + b"Many lines of command output to read.\n" * 2000),

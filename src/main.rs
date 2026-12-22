@@ -34,6 +34,7 @@ Reads a UTF-8 file or piped stdin. Markdown (GFM) is the default.\n\
 Scroll using wheel, arrows, j/k, Space, Page Up/Down, or Home/End.\n\
 Use +, -, or 0 to zoom, and q or Escape to close.";
 const MAX_INPUT: u64 = 16 * 1024 * 1024;
+const PREVIEW_FROM: usize = 384 * 1024;
 
 #[derive(Debug, Default)]
 struct Args {
@@ -159,6 +160,7 @@ fn read_input(args: &Args) -> Result<(String, String), String> {
 
 enum AppEvent {
     Image(usize, Option<image::RgbaImage>),
+    Document(Vec<document::Block>),
 }
 
 struct PointerDown {
@@ -183,10 +185,22 @@ struct Viewer {
     cursor: Option<(f32, f32)>,
     modifiers: ModifiersState,
     pointer_down: Option<PointerDown>,
+    full_document: Option<(String, Format, bool, bool)>,
+    loading: bool,
     last_click: Option<(Instant, (f32, f32))>,
 }
 
 impl Viewer {
+    fn finish_document_in_background(&mut self) {
+        if let Some((input, format, local, web)) = self.full_document.take() {
+            let proxy = self.proxy.clone();
+            std::thread::spawn(move || {
+                let blocks = document::parse(&input, format, local, web);
+                let _ = proxy.send_event(AppEvent::Document(blocks));
+            });
+        }
+    }
+
     fn queue_images(&mut self) {
         for (block, source) in self.renderer.next_images() {
             let web = media::web_url(&source);
@@ -217,6 +231,15 @@ impl ApplicationHandler<AppEvent> for Viewer {
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: AppEvent) {
         match event {
             AppEvent::Image(block, image) => self.renderer.image_ready(block, image),
+            AppEvent::Document(blocks) => {
+                self.renderer.replace_document(blocks);
+                self.loading = false;
+                self.pointer_down = None;
+                self.last_click = None;
+                if let Some(window) = &self.window {
+                    window.set_title(&self.title);
+                }
+            }
         }
         if let Some(window) = &self.window {
             window.request_redraw();
@@ -227,8 +250,13 @@ impl ApplicationHandler<AppEvent> for Viewer {
         if self.window.is_some() {
             return;
         }
+        let title = if self.loading {
+            format!("{} (loading document)", self.title)
+        } else {
+            self.title.clone()
+        };
         let attributes = Window::default_attributes()
-            .with_title(&self.title)
+            .with_title(title)
             .with_inner_size(LogicalSize::new(self.size.0, self.size.1))
             .with_min_inner_size(LogicalSize::new(200, 120));
         #[cfg(target_os = "linux")]
@@ -292,7 +320,10 @@ impl ApplicationHandler<AppEvent> for Viewer {
                             eprintln!("quidoc: submitted first document frame");
                         }
                     }
-                    self.queue_images();
+                    self.finish_document_in_background();
+                    if !self.loading {
+                        self.queue_images();
+                    }
                 }
                 false
             }
@@ -373,7 +404,7 @@ impl ApplicationHandler<AppEvent> for Viewer {
                 let Some(down) = self.pointer_down.take() else {
                     return;
                 };
-                if down.moved || down.double {
+                if down.moved || down.double || self.loading {
                     return;
                 }
                 let Some((x, y)) = self.cursor else {
@@ -516,13 +547,23 @@ fn run() -> Result<(), String> {
     } else {
         None
     };
-    let blocks = document::parse(
-        &input,
-        args.format,
-        image_root.is_some(),
-        args.web_images || config.web_images,
-    );
-    drop(input);
+    let web = args.web_images || config.web_images;
+    let local = image_root.is_some();
+    let (blocks, full_document) = if input.len() >= PREVIEW_FROM {
+        let mut end = 8192;
+        while !input.is_char_boundary(end) {
+            end -= 1;
+        }
+        let candidate = &input[..end];
+        let end = candidate
+            .rfind("\n\n")
+            .filter(|&i| i >= 4096)
+            .map_or(end, |i| i + 2);
+        let blocks = document::parse(&input[..end], args.format, false, false);
+        (blocks, Some((input, args.format, local, web)))
+    } else {
+        (document::parse(&input, args.format, local, web), None)
+    };
     let renderer = Renderer::new(config, args.format, blocks)?;
     let event_loop = EventLoop::<AppEvent>::with_user_event()
         .build()
@@ -541,6 +582,8 @@ fn run() -> Result<(), String> {
         cursor: None,
         modifiers: ModifiersState::empty(),
         pointer_down: None,
+        loading: full_document.is_some(),
+        full_document,
         last_click: None,
     };
     event_loop.run_app(&mut app).map_err(|e| e.to_string())?;
