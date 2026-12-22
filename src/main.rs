@@ -330,6 +330,16 @@ impl ApplicationHandler<MediaEvent> for Viewer {
             } if event.state == ElementState::Pressed => {
                 let step = 40. * window.scale_factor() as f32;
                 let page = self.renderer.viewport() * 0.86;
+                if self.modifiers.control_key() {
+                    let half = self.renderer.viewport() * 0.5;
+                    match event.logical_key.as_ref() {
+                        Key::Character("d" | "D") => self.renderer.scroll_by(half),
+                        Key::Character("u" | "U") => self.renderer.scroll_by(-half),
+                        _ => return,
+                    }
+                    window.request_redraw();
+                    return;
+                }
                 match event.logical_key.as_ref() {
                     Key::Named(NamedKey::Escape) | Key::Character("q") => {
                         event_loop.exit();

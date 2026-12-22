@@ -24,7 +24,7 @@ If PowerShell pipes non-ASCII text, use PowerShell 7 or set `$OutputEncoding = [
 
 `-f markdown` (default) uses GFM: CommonMark plus tables, task lists, bare autolinks, strikethrough, and HTML tag filtering, plus linked footnotes. `-f plain` preserves line breaks and indentation without interpreting markup. `-f html` renders primitive document HTML, including headings, lists, emphasis, tables, quotes, links and preformatted text. It's not a browser: no scripts, document CSS, embedded frames, form actions, or remote fetches. Links with `https:`, `http:`, or `mailto:` only open after a click. Image links are shown as alt text by default. `--local-images` decodes supported local PNG/JPEG/GIF/WebP files after first paint, within the document's directory (or working directory for stdin); remote images remain click-to-open alt text. Local image display is limited to twelve images per invocation, and animation is shown as a still. Code is monospaced with no syntax highlighting. The window doesn't support text selection or screen reader navigation yet.
 
-Scroll with the wheel, arrows, `j`/`k`, `Space`/`Shift+Space`, `Page Up`/`Page Down`, or `Home`/`End`. `+` and `-` zoom, `0` resets, and `q` or `Escape` closes the window. Closing the window returns control to the shell; the process does not stay running.
+Scroll with the wheel, arrows, `j`/`k`, `Ctrl-D`/`Ctrl-U` (half a window), `Space`/`Shift+Space`, `Page Up`/`Page Down`, or `Home`/`End`. `+` and `-` zoom, `0` resets, and `q` or `Escape` closes the window. Closing the window returns control to the shell; the process does not stay running.
 
 ## Install
 
