@@ -1,7 +1,7 @@
 use crate::{
     config::{Config, Rgb},
     document::{Align, Block, Body, Format, Ink, Span, TableRow},
-    search::{Search, Target},
+    search::{PatternJob, PatternResult, Search, Target},
 };
 use cosmic_text::{
     Attrs, BidiParagraphs, Buffer, Color, Family, FontSystem, Metrics, Shaping, Style, SwashCache,
@@ -125,7 +125,7 @@ impl View {
 pub struct Renderer {
     config: Config,
     format: Format,
-    blocks: Vec<Block>,
+    blocks: Arc<Vec<Block>>,
     fonts: FontSystem,
     swash: SwashCache,
     layout: Layout,
@@ -177,7 +177,7 @@ impl Renderer {
         Ok(Self {
             config,
             format,
-            blocks,
+            blocks: Arc::new(blocks),
             fonts: FontSystem::new_with_locale_and_db("en-US".into(), db),
             swash: SwashCache::new(),
             layout: Layout::default(),
@@ -210,7 +210,7 @@ impl Renderer {
     }
 
     pub fn replace_document(&mut self, blocks: Vec<Block>) {
-        self.blocks = blocks;
+        self.blocks = Arc::new(blocks);
         self.search.replace_document();
         self.match_selection = None;
         self.reveal_match = false;
@@ -690,7 +690,7 @@ impl Renderer {
         self.search.open && y >= self.viewport() - self.search_height()
     }
 
-    pub fn search_next(&mut self, reverse: bool) {
+    pub fn search_next(&mut self, reverse: bool) -> Option<PatternJob> {
         let start = self
             .layout
             .regions
@@ -700,8 +700,26 @@ impl Renderer {
                     .partition_point(|r| r.end <= self.scroll),
             )
             .map_or(self.layout.block, |r| r.block);
+        if self.search.pattern_mode() {
+            self.search.pattern_job(self.blocks.clone(), start, reverse)
+        } else {
+            self.match_selection = None;
+            self.reveal_match = self.search.find(&self.blocks, start, reverse);
+            None
+        }
+    }
+
+    pub fn pattern_ready(&mut self, result: PatternResult) {
+        if let Some(found) = self.search.pattern_ready(result) {
+            self.match_selection = None;
+            self.reveal_match = found;
+        }
+    }
+
+    pub fn toggle_search_pattern(&mut self) {
+        self.search.toggle_pattern();
         self.match_selection = None;
-        self.reveal_match = self.search.find(&self.blocks, start, reverse);
+        self.reveal_match = false;
     }
 
     pub fn search_edit(&mut self, input: Option<&str>) {
@@ -1014,14 +1032,20 @@ impl Renderer {
                 },
                 colors.border,
             );
-            let label = if working {
+            let label = if working || self.search.pending() {
                 "Finding…"
+            } else if self.search.invalid_pattern() {
+                "Invalid regex"
             } else if self.search.no_match() {
                 "No matches"
             } else {
                 "Find:"
             };
-            let mut value = format!("{label} ");
+            let mut value = if self.search.pattern_mode() {
+                format!("[.*] {label} ")
+            } else {
+                format!("{label} ")
+            };
             let tail = self
                 .search
                 .query

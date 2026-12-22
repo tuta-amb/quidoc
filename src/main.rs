@@ -33,7 +33,7 @@ use winit::{
 const HELP: &str = "Usage: quidoc [-f markdown|plain|html] [--config FILE] [--no-local-images] [--web-images] [FILE|-]\n\
 Reads a UTF-8 file or piped stdin. Markdown (GFM) is the default.\n\
 Scroll using wheel, arrows, j/k, Space, Page Up/Down, or Home/End.\n\
-Find text with Ctrl-F or /, then Enter / Shift-Enter.\n\
+Find text with Ctrl-F or /, then Enter / Shift-Enter. Ctrl-R toggles regex in Find.\n\
 Use +, -, or 0 to zoom, and q or Escape to close.";
 const MAX_INPUT: u64 = 16 * 1024 * 1024;
 const PREVIEW_FROM: usize = 384 * 1024;
@@ -164,6 +164,7 @@ enum AppEvent {
     Image(usize, Option<image::RgbaImage>),
     Document(Vec<document::Block>),
     Fallback(cosmic_text::fontdb::Database, String),
+    Pattern(search::PatternResult),
 }
 
 struct PointerDown {
@@ -190,6 +191,7 @@ struct Viewer {
     pointer_down: Option<PointerDown>,
     full_document: Option<(String, Format, bool, bool)>,
     loading: bool,
+    search_worker: Option<mpsc::Sender<search::PatternJob>>,
     last_click: Option<(Instant, (f32, f32))>,
 }
 
@@ -202,6 +204,24 @@ impl Viewer {
                 let _ = proxy.send_event(AppEvent::Document(blocks));
             });
         }
+    }
+
+    fn queue_pattern(&mut self, job: search::PatternJob) {
+        let worker = self.search_worker.get_or_insert_with(|| {
+            let (send, receive) = mpsc::channel::<search::PatternJob>();
+            let proxy = self.proxy.clone();
+            std::thread::spawn(move || {
+                while let Ok(job) = receive.recv() {
+                    if let Some(result) = job.run()
+                        && proxy.send_event(AppEvent::Pattern(result)).is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            send
+        });
+        let _ = worker.send(job);
     }
 
     fn queue_images(&mut self) {
@@ -234,6 +254,7 @@ impl Viewer {
 impl ApplicationHandler<AppEvent> for Viewer {
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: AppEvent) {
         match event {
+            AppEvent::Pattern(result) => self.renderer.pattern_ready(result),
             AppEvent::Image(block, image) => self.renderer.image_ready(block, image),
             AppEvent::Fallback(db, locale) => {
                 self.renderer.fallback_ready(db, locale);
@@ -485,8 +506,12 @@ impl ApplicationHandler<AppEvent> for Viewer {
                             window.set_ime_allowed(false);
                         }
                         Key::Named(NamedKey::Enter) if !self.loading => {
-                            self.renderer.search_next(self.modifiers.shift_key());
+                            if let Some(job) = self.renderer.search_next(self.modifiers.shift_key())
+                            {
+                                self.queue_pattern(job);
+                            }
                         }
+                        Key::Character("r" | "R") if ctrl => self.renderer.toggle_search_pattern(),
                         Key::Named(NamedKey::Backspace) => self.renderer.search_edit(None),
                         _ if !ctrl && let Some(text) = event.text.as_deref() => {
                             self.renderer.search_edit(Some(text))
@@ -641,6 +666,7 @@ fn run() -> Result<(), String> {
         loading: full_document.is_some(),
         full_document,
         last_click: None,
+        search_worker: None,
     };
     event_loop.run_app(&mut app).map_err(|e| e.to_string())?;
     match app.error {
