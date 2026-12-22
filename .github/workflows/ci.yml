@@ -21,6 +21,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - run: rustup update stable --no-self-update
       - run: rustup component add rustfmt --toolchain stable
+      - uses: Swatinem/rust-cache@401aff9a7a08acb9d27b64936a90db81024cff97 # v2.8.2
       - run: cargo +stable fmt --check
       - run: cargo +stable test --locked
       - run: cargo +stable build --release --locked
