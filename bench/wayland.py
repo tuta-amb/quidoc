@@ -204,7 +204,6 @@ def main():
                         if args.fixture == "local-image":
                             capture_ink, capture_height = (7, 144, 56), 160
                             (temporary / "sample.png").write_bytes(color_png(capture_ink))
-                            flags.append("--local-images")
 
                         elapsed = []
                         for i in range(args.trials):

@@ -8,7 +8,7 @@ use std::{
 const BUNDLED: &str = "Atkinson Hyperlegible Next";
 const MONO: &str = "Atkinson Hyperlegible Mono";
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub colors: Palette,
@@ -16,7 +16,22 @@ pub struct Config {
     pub typography: Typography,
     pub window: WindowSize,
     pub system_font_fallback: bool,
+    pub local_images: bool,
     pub web_images: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            colors: Palette::default(),
+            spacing: Spacing::default(),
+            typography: Typography::default(),
+            window: WindowSize::default(),
+            system_font_fallback: false,
+            local_images: true,
+            web_images: false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

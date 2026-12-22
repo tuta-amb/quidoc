@@ -30,7 +30,7 @@ use winit::{
     window::{CursorIcon, Window, WindowId},
 };
 
-const HELP: &str = "Usage: quidoc [-f markdown|plain|html] [--config FILE] [--local-images] [--web-images] [FILE|-]\n\
+const HELP: &str = "Usage: quidoc [-f markdown|plain|html] [--config FILE] [--no-local-images] [--web-images] [FILE|-]\n\
 Reads a UTF-8 file or piped stdin. Markdown (GFM) is the default.\n\
 Scroll using wheel, arrows, j/k, Space, Page Up/Down, or Home/End.\n\
 Find text with Ctrl-F or /, then Enter / Shift-Enter.\n\
@@ -43,7 +43,7 @@ struct Args {
     format: Format,
     path: Option<PathBuf>,
     config: Option<PathBuf>,
-    local_images: bool,
+    local_images: Option<bool>,
     web_images: bool,
 }
 
@@ -73,8 +73,8 @@ fn cli(args: impl IntoIterator<Item = OsString>) -> Result<Action, String> {
                 result.web_images = true;
                 continue;
             }
-            if arg == "--local-images" {
-                result.local_images = true;
+            if arg == "--local-images" || arg == "--no-local-images" {
+                result.local_images = Some(arg == "--local-images");
                 continue;
             }
             if arg == "--config" {
@@ -213,6 +213,7 @@ impl Viewer {
                 let proxy = self.proxy.clone();
                 std::thread::spawn(move || {
                     let client = web.then(media::web_client);
+                    let root = root.and_then(|p| p.canonicalize().ok());
                     while let Ok((block, source)) = receive.recv() {
                         let image = match &client {
                             Some(client) => media::load_web(client, &source),
@@ -589,7 +590,7 @@ fn run() -> Result<(), String> {
     let (input, title) = read_input(&args)?;
     let config = Config::load(args.config.as_deref())?;
     let size = (config.window.width, config.window.height);
-    let image_root = if args.local_images {
+    let image_root = if args.local_images.unwrap_or(config.local_images) {
         let base = args
             .path
             .as_deref()
@@ -597,10 +598,7 @@ fn run() -> Result<(), String> {
             .and_then(|p| p.parent())
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| std::path::Path::new("."));
-        Some(
-            base.canonicalize()
-                .map_err(|e| format!("cannot open image directory: {e}"))?,
-        )
+        Some(base.to_owned())
     } else {
         None
     };
@@ -666,6 +664,19 @@ mod tests {
     use super::*;
     fn args(list: &[&str]) -> Result<Action, String> {
         cli(list.iter().map(OsString::from))
+    }
+
+    #[test]
+    fn local_images_default_on_and_flags_override() {
+        assert!(Config::default().local_images);
+        let Action::Show(a) = args(&["--no-local-images"]).unwrap() else {
+            panic!()
+        };
+        assert_eq!(a.local_images, Some(false));
+        let Action::Show(a) = args(&["--no-local-images", "--local-images"]).unwrap() else {
+            panic!()
+        };
+        assert_eq!(a.local_images, Some(true));
     }
 
     #[test]

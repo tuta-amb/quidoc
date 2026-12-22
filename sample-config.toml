@@ -6,6 +6,9 @@
 # Enable to perform that scan before first paint. Not needed for font_files.
 system_font_fallback = false
 
+# Set false to show alt text instead of reading local image files.
+local_images = true
+
 # Opt in to HTTPS image requests when the document contains remote images.
 web_images = false
 
