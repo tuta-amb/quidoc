@@ -13,9 +13,11 @@ import json
 import math
 import os
 import statistics
+import struct
 import subprocess
 import tempfile
 import time
+import zlib
 from pathlib import Path
 
 
@@ -56,6 +58,7 @@ FIXTURES = {
     "gfm": ("markdown", LONG),
     "plain": ("plain", b"Heading\n\n  Readable indented command output.\n"),
     "html": ("html", b"<h1>Heading</h1><p>Plain <strong>HTML</strong> via stdin.</p>"),
+    "local-image": ("markdown", b"# Local image\n\n![color sample](sample.png)\n"),
 }
 
 
@@ -96,9 +99,9 @@ class Screen:
             raise RuntimeError("cannot connect to the capture display")
         self.root = self.x.XDefaultRootWindow(self.display)
 
-    def text_pixels(self):
+    def text_pixels(self, ink_rgb, height):
         # The first heading starts around (140, 32), not in any window decorations.
-        image = self.x.XGetImage(self.display, self.root, 112, 15, 780, 85, 0xffffffff, 2)
+        image = self.x.XGetImage(self.display, self.root, 112, 15, 780, height, 0xffffffff, 2)
         if not image:
             raise RuntimeError("could not sample the compositor")
         try:
@@ -107,7 +110,7 @@ class Screen:
                 raise RuntimeError("capture expected 32-bit little-endian XRGB")
             data = c.string_at(img.data, img.bytes_per_line * img.height)
             # Match complete, aligned pixels, independent of the unused fourth byte.
-            ink = bytes(reversed(INK))
+            ink = bytes(reversed(ink_rgb))
             found = 0
             pos = data.find(ink)
             while pos >= 0:
@@ -138,6 +141,16 @@ def start_display():
         if "proc" in locals():
             stop(proc)
         raise
+
+
+def color_png(rgb):
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
+
+    width, height = 160, 80
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    pixels = (b"\0" + bytes(rgb) * width) * height
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(pixels)) + chunk(b"IEND", b"")
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -181,11 +194,17 @@ def main():
                             lines.extend(["[typography]", f"family = {json.dumps(args.custom_family, ensure_ascii=False)}", f"font_files = {json.dumps([str(p.resolve()) for p in args.font], ensure_ascii=False)}"])
                         config.write_text("\n".join(lines) + "\n", encoding="utf-8")
                         fmt, payload = FIXTURES[args.fixture]
+                        capture_ink, capture_height = INK, 85
+                        flags = []
+                        if args.fixture == "local-image":
+                            capture_ink, capture_height = (7, 144, 56), 160
+                            (temporary / "sample.png").write_bytes(color_png(capture_ink))
+                            flags.append("--local-images")
 
                         elapsed = []
                         for i in range(args.trials):
                             deadline = time.monotonic() + 2
-                            while screen.text_pixels():
+                            while screen.text_pixels(capture_ink, capture_height):
                                 if time.monotonic() > deadline:
                                     raise RuntimeError("previous window still visible; result would be invalid")
                                 time.sleep(0.002)
@@ -198,10 +217,10 @@ def main():
                                 output.write(payload)
                             with os.fdopen(reader, "rb") as source:
                                 t0 = time.perf_counter_ns()
-                                proc = subprocess.Popen([executable, "--config", config, "-f", fmt], env=env, stdin=source)
+                                proc = subprocess.Popen([executable, "--config", config, "-f", fmt, *flags], env=env, stdin=source, cwd=temporary)
                                 try:
                                     while True:
-                                        if screen.text_pixels():
+                                        if screen.text_pixels(capture_ink, capture_height):
                                             elapsed.append((time.perf_counter_ns() - t0) / 1e6)
                                             if i == 0 and args.snapshot:
                                                 from PIL import ImageGrab
