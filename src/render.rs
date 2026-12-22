@@ -360,6 +360,10 @@ impl Renderer {
             if ri > start.region && !self.blocks[region.block].continued {
                 output.push('\n');
             }
+            if let Body::Blank(lines) = self.blocks[region.block].body {
+                output.extend(std::iter::repeat_n('\n', lines.saturating_sub(1)));
+                continue;
+            }
             for (ti, text) in region.texts.iter().enumerate() {
                 let key = (ri, ti);
                 if key < (start.region, start.text) || key > (end.region, end.text) {
@@ -462,6 +466,11 @@ impl Renderer {
         let width = (v.measure - (x - v.x)).max(1.);
         let mut y = l.y;
         let (advance, after) = match &block.body {
+            Body::Blank(lines) => {
+                y += (c.typography.font_size * v.scale * c.spacing.line_height).ceil()
+                    * *lines as f32;
+                (true, 0.)
+            }
             Body::Rule => {
                 y += 4. * v.scale;
                 region.rectangles.push((

@@ -58,6 +58,7 @@ pub struct TableRow {
 pub enum Body {
     Text(Vec<Span>),
     Rule,
+    Blank(usize),
     Image {
         source: String,
         alt: String,
@@ -688,7 +689,16 @@ pub fn parse(input: &str, format: Format, local_images: bool, web_images: bool) 
         Format::Plain => {
             // Keep indentation and line breaks. Separate lines also let the first viewport
             // lay out without shaping every line of a long command output.
+            let mut empty = 0;
             for line in input.lines() {
+                if line.is_empty() {
+                    empty += 1;
+                    continue;
+                }
+                if empty > 0 {
+                    b.emit(Body::Blank(empty), false);
+                    empty = 0;
+                }
                 b.emit(
                     Body::Text(vec![Span {
                         text: line.to_owned(),
@@ -696,6 +706,9 @@ pub fn parse(input: &str, format: Format, local_images: bool, web_images: bool) 
                     }]),
                     false,
                 );
+            }
+            if empty > 0 {
+                b.emit(Body::Blank(empty), false);
             }
         }
         Format::Markdown | Format::Html => {
@@ -866,6 +879,13 @@ mod tests {
             reconstructed.extend(spans.into_iter().map(|span| span.text));
         }
         assert_eq!(reconstructed, text);
+    }
+
+    #[test]
+    fn empty_plain_lines_use_one_region() {
+        let blocks = parse(&"\n".repeat(20_000), Format::Plain, false, false);
+        assert_eq!(blocks.len(), 1);
+        assert!(matches!(blocks[0].body, Body::Blank(20_000)));
     }
 
     #[test]
