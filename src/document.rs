@@ -1,6 +1,9 @@
 use ego_tree::NodeRef;
 use scraper::{ElementRef, Html, Node};
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Format {
@@ -126,6 +129,7 @@ struct Builder {
     marker: String,
     anchors: Vec<String>,
     used_anchors: HashSet<String>,
+    next_anchor_suffix: HashMap<String, usize>,
     local_images: bool,
     web_images: bool,
 }
@@ -269,10 +273,15 @@ impl Builder {
             let slug = slug::slugify(title);
             if !slug.is_empty() {
                 let mut id = slug.clone();
-                let mut n = 1;
-                while !self.used_anchors.insert(id.clone()) {
-                    id = format!("{slug}-{n}");
-                    n += 1;
+                if !self.used_anchors.insert(id.clone()) {
+                    let suffix = self.next_anchor_suffix.entry(slug.clone()).or_insert(1);
+                    loop {
+                        id = format!("{slug}-{suffix}");
+                        *suffix += 1;
+                        if self.used_anchors.insert(id.clone()) {
+                            break;
+                        }
+                    }
                 }
                 self.anchors.push(id);
             }
@@ -719,6 +728,15 @@ mod tests {
         );
         assert!(spans.iter().any(|s| s.ink.link.as_deref() == Some("#x")));
         assert!(spans.iter().any(|s| s.text.contains("\nnext")));
+    }
+
+    #[test]
+    fn duplicate_headings_skip_explicit_ids_and_keep_next_suffix() {
+        let source = "<p id=section-1>Occupied</p>\n\n".to_owned() + &"## Section\n\n".repeat(2000);
+        let blocks = parse(&source, Format::Markdown, false, false);
+        assert_eq!(blocks[1].anchors, ["section"]);
+        assert_eq!(blocks[2].anchors, ["section-2"]);
+        assert_eq!(blocks.last().unwrap().anchors, ["section-2000"]);
     }
 
     #[test]
