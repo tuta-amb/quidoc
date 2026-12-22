@@ -1,4 +1,410 @@
 mod config;
 mod document;
 mod render;
-fn main() {}
+
+use config::Config;
+use document::Format;
+use render::Renderer;
+use softbuffer::{Context, Surface};
+use std::{
+    env,
+    ffi::OsString,
+    fs::File,
+    io::{self, IsTerminal, Read},
+    num::NonZeroU32,
+    path::PathBuf,
+    process::ExitCode,
+    rc::Rc,
+};
+use winit::{
+    application::ApplicationHandler,
+    dpi::LogicalSize,
+    event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
+    event_loop::{ActiveEventLoop, EventLoop},
+    keyboard::{Key, ModifiersState, NamedKey},
+    window::{CursorIcon, Window, WindowId},
+};
+
+const HELP: &str = "Usage: quidoc [-f markdown|plain|html] [--config FILE] [FILE|-]\n\
+Reads a UTF-8 file or piped stdin. Markdown (GFM) is the default.\n\
+Scroll using wheel, arrows, j/k, Space, Page Up/Down, or Home/End.\n\
+Use +, -, or 0 to zoom, and q or Escape to close.";
+const MAX_INPUT: u64 = 16 * 1024 * 1024;
+
+#[derive(Debug, Default)]
+struct Args {
+    format: Format,
+    path: Option<PathBuf>,
+    config: Option<PathBuf>,
+}
+
+enum Action {
+    Show(Args),
+    Help,
+    Version,
+}
+
+fn cli(args: impl IntoIterator<Item = OsString>) -> Result<Action, String> {
+    let mut result = Args::default();
+    let mut options = true;
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        if options {
+            if arg == "--" {
+                options = false;
+                continue;
+            }
+            if arg == "--help" || arg == "-h" {
+                return Ok(Action::Help);
+            }
+            if arg == "--version" || arg == "-V" {
+                return Ok(Action::Version);
+            }
+            if arg == "--config" {
+                result.config = Some(iter.next().ok_or("--config needs a path")?.into());
+                continue;
+            }
+            if arg == "--format"
+                || arg == "-f"
+                || arg.to_str().is_some_and(|s| s.starts_with("--format="))
+            {
+                let value =
+                    if let Some(value) = arg.to_str().and_then(|s| s.strip_prefix("--format=")) {
+                        value.into()
+                    } else {
+                        iter.next().ok_or("-f needs a format")?
+                    };
+                result.format = match value.to_str() {
+                    Some("md" | "markdown" | "gfm") => Format::Markdown,
+                    Some("plain" | "text" | "txt") => Format::Plain,
+                    Some("html") => Format::Html,
+                    _ => {
+                        return Err(format!(
+                            "unknown format {:?}; use markdown, plain, or html",
+                            value
+                        ));
+                    }
+                };
+                continue;
+            }
+            if arg != "-" && arg.to_string_lossy().starts_with('-') {
+                return Err(format!("unknown option {arg:?}; see --help"));
+            }
+        }
+        if result.path.is_some() {
+            return Err("expected one file or stdin; see --help".into());
+        }
+        result.path = Some(arg.into());
+    }
+    Ok(Action::Show(result))
+}
+
+fn read_input(args: &Args) -> Result<(String, String), String> {
+    let path = args.path.as_deref().filter(|p| p.as_os_str() != "-");
+    let mut bytes = Vec::with_capacity(4096);
+    let title = if let Some(path) = path {
+        File::open(path)
+            .and_then(|file| file.take(MAX_INPUT + 1).read_to_end(&mut bytes))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        format!(
+            "{} · quidoc",
+            path.file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy()
+        )
+    } else {
+        if args.path.is_none() && io::stdin().is_terminal() {
+            return Err("pipe text into quidoc or pass a file; see --help".into());
+        }
+        io::stdin()
+            .lock()
+            .take(MAX_INPUT + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("stdin: {e}"))?;
+        "quidoc".into()
+    };
+    if bytes.len() as u64 > MAX_INPUT {
+        return Err("input exceeds the 16 MiB limit".into());
+    }
+    let input = if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
+        let little_endian = bytes[0] == 0xff;
+        let words = bytes[2..].chunks(2).map(|chunk| match chunk {
+            [a, b] if little_endian => u16::from_le_bytes([*a, *b]),
+            [a, b] => u16::from_be_bytes([*a, *b]),
+            _ => 0xfffd,
+        });
+        char::decode_utf16(words)
+            .map(|ch| ch.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect()
+    } else {
+        let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
+        String::from_utf8_lossy(bytes).into_owned()
+    };
+    Ok((input, title))
+}
+
+struct Viewer {
+    title: String,
+    window: Option<Rc<Window>>,
+    surface: Option<Surface<Rc<Window>, Rc<Window>>>,
+    renderer: Renderer,
+    size: (u32, u32),
+    error: Option<String>,
+    first_frame: bool,
+    cursor: Option<(f32, f32)>,
+    modifiers: ModifiersState,
+}
+
+impl ApplicationHandler for Viewer {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let attributes = Window::default_attributes()
+            .with_title(&self.title)
+            .with_inner_size(LogicalSize::new(self.size.0, self.size.1))
+            .with_min_inner_size(LogicalSize::new(200, 120));
+        #[cfg(target_os = "linux")]
+        let attributes = {
+            use winit::platform::wayland::WindowAttributesExtWayland;
+            attributes.with_name("quidoc", "quidoc")
+        };
+        let show = || -> Result<_, Box<dyn std::error::Error>> {
+            let window = Rc::new(event_loop.create_window(attributes)?);
+            let context = Context::new(window.clone())?;
+            let surface = Surface::new(&context, window.clone())?;
+            Ok((window, surface))
+        };
+        match show() {
+            Ok((window, surface)) => {
+                window.request_redraw();
+                self.window = Some(window);
+                self.surface = Some(surface);
+            }
+            Err(e) => {
+                self.error = Some(format!("cannot open native window: {e}"));
+                event_loop.exit();
+            }
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        let Some(window) = self.window.as_ref().filter(|w| w.id() == id) else {
+            return;
+        };
+        let redraw = match event {
+            WindowEvent::CloseRequested => {
+                event_loop.exit();
+                false
+            }
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => true,
+            WindowEvent::RedrawRequested => {
+                let size = window.inner_size();
+                let (Some(width), Some(height)) =
+                    (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
+                else {
+                    return;
+                };
+                self.renderer
+                    .resize(size.width, size.height, window.scale_factor() as f32);
+                let surface = self.surface.as_mut().expect("window has a surface");
+                let result = (|| {
+                    surface.resize(width, height)?;
+                    let mut buffer = surface.buffer_mut()?;
+                    self.renderer.draw(&mut buffer);
+                    window.pre_present_notify();
+                    buffer.present()
+                })();
+                if let Err(error) = result {
+                    self.error = Some(format!("could not present the document: {error}"));
+                    event_loop.exit();
+                } else if !self.first_frame {
+                    self.first_frame = true;
+                    if env::var_os("QUIDOC_TRACE").is_some() {
+                        eprintln!("quidoc: submitted first document frame");
+                    }
+                }
+                false
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let y = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y * 55. * window.scale_factor() as f32,
+                    MouseScrollDelta::PixelDelta(p) => p.y as f32,
+                };
+                self.renderer.scroll_by(-y);
+                true
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let p = (position.x as f32, position.y as f32);
+                self.cursor = Some(p);
+                window.set_cursor(if self.renderer.link_at(p.0, p.1).is_some() {
+                    CursorIcon::Pointer
+                } else {
+                    CursorIcon::Default
+                });
+                false
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.cursor = None;
+                false
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            } => {
+                let Some(target) = self.cursor.and_then(|(x, y)| self.renderer.link_at(x, y))
+                else {
+                    return;
+                };
+                if let Some(anchor) = target.strip_prefix('#') {
+                    self.renderer.anchor(anchor);
+                    true
+                } else {
+                    if let Err(e) = open::that_detached(&*target) {
+                        eprintln!("quidoc: cannot open link: {e}");
+                    }
+                    false
+                }
+            }
+            WindowEvent::ModifiersChanged(m) => {
+                self.modifiers = m.state();
+                false
+            }
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } if event.state == ElementState::Pressed => {
+                let step = 40. * window.scale_factor() as f32;
+                let page = self.renderer.viewport() * 0.86;
+                match event.logical_key.as_ref() {
+                    Key::Named(NamedKey::Escape) | Key::Character("q") => {
+                        event_loop.exit();
+                        false
+                    }
+                    Key::Named(NamedKey::ArrowDown) | Key::Character("j") => {
+                        self.renderer.scroll_by(step);
+                        true
+                    }
+                    Key::Named(NamedKey::ArrowUp) | Key::Character("k") => {
+                        self.renderer.scroll_by(-step);
+                        true
+                    }
+                    Key::Named(NamedKey::PageDown) => {
+                        self.renderer.scroll_by(page);
+                        true
+                    }
+                    Key::Named(NamedKey::PageUp) => {
+                        self.renderer.scroll_by(-page);
+                        true
+                    }
+                    Key::Named(NamedKey::Space) => {
+                        self.renderer.scroll_by(if self.modifiers.shift_key() {
+                            -page
+                        } else {
+                            page
+                        });
+                        true
+                    }
+                    Key::Named(NamedKey::Home) => {
+                        self.renderer.top();
+                        true
+                    }
+                    Key::Named(NamedKey::End) => {
+                        self.renderer.end();
+                        true
+                    }
+                    Key::Character("+" | "=") => {
+                        self.renderer.zoom(1.12, window.scale_factor() as f32);
+                        true
+                    }
+                    Key::Character("-" | "_") => {
+                        self.renderer.zoom(1. / 1.12, window.scale_factor() as f32);
+                        true
+                    }
+                    Key::Character("0") => {
+                        self.renderer.zoom(0., window.scale_factor() as f32);
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        };
+        if redraw {
+            window.request_redraw();
+        }
+    }
+}
+
+fn run() -> Result<(), String> {
+    let args = match cli(env::args_os().skip(1))? {
+        Action::Help => {
+            println!("{HELP}");
+            return Ok(());
+        }
+        Action::Version => {
+            println!("quidoc {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Action::Show(args) => args,
+    };
+    let (input, title) = read_input(&args)?;
+    let config = Config::load(args.config.as_deref())?;
+    let size = (config.window.width, config.window.height);
+    let blocks = document::parse(&input, args.format);
+    drop(input);
+    let renderer = Renderer::new(config, args.format, blocks)?;
+    let event_loop =
+        EventLoop::new().map_err(|e| format!("could not initialize the display: {e}"))?;
+    let mut app = Viewer {
+        title,
+        window: None,
+        surface: None,
+        size,
+        renderer,
+        error: None,
+        first_frame: false,
+        cursor: None,
+        modifiers: ModifiersState::empty(),
+    };
+    event_loop.run_app(&mut app).map_err(|e| e.to_string())?;
+    match app.error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("quidoc: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn args(list: &[&str]) -> Result<Action, String> {
+        cli(list.iter().map(OsString::from))
+    }
+
+    #[test]
+    fn format_and_dash_filename() {
+        let Action::Show(a) = args(&["-f", "html", "--", "-doc"]).unwrap() else {
+            panic!()
+        };
+        assert_eq!(a.format, Format::Html);
+        assert_eq!(a.path, Some("-doc".into()));
+        let Action::Show(a) = args(&["--format=plain", "-"]).unwrap() else {
+            panic!()
+        };
+        assert_eq!(a.format, Format::Plain);
+        assert!(args(&["-f", "nope"]).is_err());
+        assert!(args(&["a", "b"]).is_err());
+    }
+}
