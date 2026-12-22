@@ -984,6 +984,69 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "microbenchmark; run in release mode with --ignored --nocapture"]
+    fn benchmark_grapheme_cuts() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        fn run(mut input: &str, extended: bool) -> usize {
+            let mut count = 0;
+            while input.len() > 4096 {
+                let mut cut = 4096;
+                if extended {
+                    cut = grapheme_cut(input, cut);
+                } else {
+                    while !input.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                }
+                input = &input[cut..];
+                count += cut;
+            }
+            count
+        }
+
+        fn micros(input: &str, extended: bool, batch: u32) -> f64 {
+            let before = Instant::now();
+            for _ in 0..batch {
+                black_box(run(black_box(input), black_box(extended)));
+            }
+            before.elapsed().as_secs_f64() * 1e6 / f64::from(batch)
+        }
+
+        for (name, motif, bytes) in [
+            ("ASCII", "log word", 50_000),
+            ("combining + ZWJ", "a\u{301}👩‍👩‍👧‍👦", 50_000),
+            ("combining + ZWJ", "a\u{301}👩‍👩‍👧‍👦", 4 * 1024 * 1024),
+            ("regional indicators", "🇮🇸", 4 * 1024 * 1024),
+        ] {
+            let input = motif.repeat(bytes / motif.len());
+            let batch = if input.len() < 100_000 { 2000 } else { 100 };
+            let mut old = Vec::new();
+            let mut new = Vec::new();
+            for round in 0..31 {
+                let first = micros(&input, round % 2 != 0, batch);
+                let second = micros(&input, round % 2 == 0, batch);
+                if round % 2 == 0 {
+                    old.push(first);
+                    new.push(second);
+                } else {
+                    old.push(second);
+                    new.push(first);
+                }
+            }
+            old.sort_by(f64::total_cmp);
+            new.sort_by(f64::total_cmp);
+            println!(
+                "{name} ({} bytes): UTF-8-cut {:.3} µs, grapheme-cut {:.3} µs (median, 31 batches)",
+                input.len(),
+                old[15],
+                new[15]
+            );
+        }
+    }
+
+    #[test]
     fn empty_plain_lines_use_one_region() {
         let blocks = parse(&"\n".repeat(20_000), Format::Plain, false, false);
         assert_eq!(blocks.len(), 1);
