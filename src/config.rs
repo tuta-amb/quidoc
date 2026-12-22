@@ -52,6 +52,7 @@ pub struct Palette {
     pub accent: Rgb,
     pub border: Rgb,
     pub code: Rgb,
+    pub selection: Rgb,
 }
 
 impl Default for Palette {
@@ -63,6 +64,7 @@ impl Default for Palette {
             accent: Rgb(0x0f52ba),
             border: Rgb(0xc9c7c0),
             code: Rgb(0xebe9e3),
+            selection: Rgb(0xb9d4fa),
         }
     }
 }

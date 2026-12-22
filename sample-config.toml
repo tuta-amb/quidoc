@@ -6,6 +6,9 @@
 # language coverage. This is an opt-in system scan, not needed for font_files.
 system_font_fallback = false
 
+# Opt in to HTTPS image requests when the document contains remote images.
+web_images = false
+
 [colors]
 background = "#f7f6f3"
 foreground = "#252522"
@@ -13,6 +16,7 @@ muted = "#55534d"
 accent = "#0f52ba"
 border = "#c9c7c0"
 code = "#ebe9e3"
+selection = "#b9d4fa"
 
 [spacing]
 margin = 32.0

@@ -1,3 +1,4 @@
+mod clipboard;
 mod config;
 mod document;
 mod media;
@@ -5,7 +6,7 @@ mod render;
 
 use config::Config;
 use document::Format;
-use render::Renderer;
+use render::{Position, Renderer};
 use softbuffer::{Context, Surface};
 use std::{
     env,
@@ -16,7 +17,8 @@ use std::{
     path::PathBuf,
     process::ExitCode,
     rc::Rc,
-    sync::mpsc,
+    sync::{Arc, mpsc},
+    time::{Duration, Instant},
 };
 use winit::{
     application::ApplicationHandler,
@@ -159,6 +161,14 @@ enum AppEvent {
     Image(usize, Option<image::RgbaImage>),
 }
 
+struct PointerDown {
+    coordinates: (f32, f32),
+    anchor: Option<Position>,
+    link: Option<Arc<str>>,
+    moved: bool,
+    double: bool,
+}
+
 struct Viewer {
     title: String,
     window: Option<Rc<Window>>,
@@ -172,6 +182,8 @@ struct Viewer {
     proxy: EventLoopProxy<AppEvent>,
     cursor: Option<(f32, f32)>,
     modifiers: ModifiersState,
+    pointer_down: Option<PointerDown>,
+    last_click: Option<(Instant, (f32, f32))>,
 }
 
 impl Viewer {
@@ -295,8 +307,26 @@ impl ApplicationHandler<AppEvent> for Viewer {
             WindowEvent::CursorMoved { position, .. } => {
                 let p = (position.x as f32, position.y as f32);
                 self.cursor = Some(p);
+                if let Some(down) = &mut self.pointer_down {
+                    if (p.0 - down.coordinates.0).hypot(p.1 - down.coordinates.1)
+                        > 4. * window.scale_factor() as f32
+                    {
+                        down.moved = true;
+                    }
+                    if down.moved
+                        && !down.double
+                        && let (Some(start), Some(end)) =
+                            (down.anchor, self.renderer.selection_point(p.0, p.1))
+                    {
+                        self.renderer.select_between(start, end);
+                        window.set_cursor(CursorIcon::Text);
+                        return window.request_redraw();
+                    }
+                }
                 window.set_cursor(if self.renderer.link_at(p.0, p.1).is_some() {
                     CursorIcon::Pointer
+                } else if self.renderer.want_text_cursor(p.0, p.1) {
+                    CursorIcon::Text
                 } else {
                     CursorIcon::Default
                 });
@@ -307,16 +337,59 @@ impl ApplicationHandler<AppEvent> for Viewer {
                 false
             }
             WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } => {
+                let Some(p) = self.cursor else {
+                    return;
+                };
+                let now = Instant::now();
+                let double = self.last_click.take().is_some_and(|(time, origin)| {
+                    now.duration_since(time) < Duration::from_millis(450)
+                        && (p.0 - origin.0).hypot(p.1 - origin.1)
+                            < 5. * window.scale_factor() as f32
+                });
+                let anchor = self.renderer.selection_point(p.0, p.1);
+                if double && let Some(at) = anchor {
+                    self.renderer.select_word(at);
+                } else {
+                    self.renderer.clear_selection();
+                }
+                self.pointer_down = Some(PointerDown {
+                    coordinates: p,
+                    anchor,
+                    link: self.renderer.link_at(p.0, p.1),
+                    moved: false,
+                    double,
+                });
+                true
+            }
+            WindowEvent::MouseInput {
                 state: ElementState::Released,
                 button: MouseButton::Left,
                 ..
             } => {
-                let Some(target) = self.cursor.and_then(|(x, y)| self.renderer.link_at(x, y))
+                let Some(down) = self.pointer_down.take() else {
+                    return;
+                };
+                if down.moved || down.double {
+                    return;
+                }
+                let Some((x, y)) = self.cursor else {
+                    return;
+                };
+                self.last_click = Some((Instant::now(), (x, y)));
+                let Some(target) = down
+                    .link
+                    .filter(|link| self.renderer.link_at(x, y).as_ref() == Some(link))
                 else {
                     return;
                 };
                 if let Some(anchor) = target.strip_prefix('#') {
-                    self.renderer.anchor(anchor);
+                    if let Ok(anchor) = percent_encoding::percent_decode_str(anchor).decode_utf8() {
+                        self.renderer.anchor(&anchor);
+                    }
                     true
                 } else {
                     if let Err(e) = open::that_detached(&*target) {
@@ -341,6 +414,13 @@ impl ApplicationHandler<AppEvent> for Viewer {
                     match event.logical_key.as_ref() {
                         Key::Character("d" | "D") => self.renderer.scroll_by(half),
                         Key::Character("u" | "U") => self.renderer.scroll_by(-half),
+                        Key::Character("c" | "C") => {
+                            if let Some(text) = self.renderer.selected_text()
+                                && let Err(e) = clipboard::copy(text)
+                            {
+                                eprintln!("quidoc: cannot copy selection: {e}");
+                            }
+                        }
                         _ => return,
                     }
                     window.request_redraw();
@@ -460,6 +540,8 @@ fn run() -> Result<(), String> {
         proxy: event_loop.create_proxy(),
         cursor: None,
         modifiers: ModifiersState::empty(),
+        pointer_down: None,
+        last_click: None,
     };
     event_loop.run_app(&mut app).map_err(|e| e.to_string())?;
     match app.error {

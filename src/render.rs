@@ -9,6 +9,7 @@ use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
 };
+use unicode_segmentation::UnicodeSegmentation;
 
 const FONTS: [&[u8]; 5] = [
     include_bytes!("../fonts/regular.ttf"),
@@ -66,6 +67,30 @@ struct Layout {
     links: Vec<Hover>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Position {
+    region: usize,
+    text: usize,
+    line: usize,
+    byte: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Selection {
+    start: Position,
+    end: Position,
+}
+
+impl Selection {
+    fn ordered(self) -> (Position, Position) {
+        if self.start <= self.end {
+            (self.start, self.end)
+        } else {
+            (self.end, self.start)
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct View {
     width: u32,
@@ -106,6 +131,7 @@ pub struct Renderer {
     images: HashMap<usize, image::RgbaImage>,
     requested_images: HashSet<usize>,
     pending_images: usize,
+    selection: Option<Selection>,
 }
 
 impl Renderer {
@@ -147,6 +173,7 @@ impl Renderer {
             images: HashMap::new(),
             requested_images: HashSet::new(),
             pending_images: 0,
+            selection: None,
         })
     }
 
@@ -156,6 +183,7 @@ impl Renderer {
             ..Layout::default()
         };
         self.swash = SwashCache::new();
+        self.selection = None;
     }
 
     fn metrics(&self, width: u32, height: u32, scale: f32) -> View {
@@ -204,6 +232,150 @@ impl Renderer {
             .iter()
             .find(|hit| hit.area.contains(x, y))
             .map(|hit| hit.link.clone())
+    }
+
+    pub fn selection_point(&self, x: f32, y: f32) -> Option<Position> {
+        let y = y + self.scroll.round();
+        let range = &self.layout.regions;
+        if range.is_empty() {
+            return None;
+        }
+        let current = range.partition_point(|r| r.end <= y).min(range.len() - 1);
+        let (region_index, region) = range
+            .iter()
+            .enumerate()
+            .skip(current)
+            .find(|(_, r)| !r.texts.is_empty() && r.image.is_none())
+            .or_else(|| {
+                range[..current]
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, r)| !r.texts.is_empty() && r.image.is_none())
+            })?;
+        let (text_index, text) = region.texts.iter().enumerate().min_by(|(_, a), (_, b)| {
+            let distance = |t: &Text| (t.x - x).max(x - t.x - t.clip.w).max(0.);
+            distance(a).total_cmp(&distance(b))
+        })?;
+        let cursor = text.buffer.hit(x - text.x.round(), y - text.y.round())?;
+        Some(Position {
+            region: region_index,
+            text: text_index,
+            line: cursor.line,
+            byte: cursor.index,
+        })
+    }
+
+    pub fn want_text_cursor(&self, x: f32, y: f32) -> bool {
+        let y = y + self.scroll.round();
+        let index = self.layout.regions.partition_point(|r| r.end <= y);
+        self.layout
+            .regions
+            .get(index)
+            .is_some_and(|r| r.image.is_none() && r.texts.iter().any(|t| t.clip.contains(x, y)))
+    }
+
+    pub fn select_between(&mut self, start: Position, end: Position) {
+        self.selection = Some(Selection { start, end });
+    }
+    pub fn clear_selection(&mut self) {
+        self.selection = None;
+    }
+
+    pub fn select_word(&mut self, at: Position) {
+        let Some(text) = self
+            .layout
+            .regions
+            .get(at.region)
+            .and_then(|r| r.texts.get(at.text))
+            .and_then(|t| t.buffer.lines.get(at.line))
+            .map(|l| l.text())
+        else {
+            return;
+        };
+        let bounds = text
+            .split_word_bound_indices()
+            .find(|&(start, segment)| start <= at.byte && at.byte < start + segment.len())
+            .or_else(|| {
+                text.split_word_bound_indices()
+                    .next_back()
+                    .filter(|_| at.byte == text.len())
+            });
+        if let Some((start, word)) = bounds {
+            self.select_between(
+                Position { byte: start, ..at },
+                Position {
+                    byte: start + word.len(),
+                    ..at
+                },
+            );
+        }
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        let (start, end) = self.selection?.ordered();
+        if start == end {
+            return None;
+        }
+        let mut output = String::new();
+        for (ri, region) in self
+            .layout
+            .regions
+            .iter()
+            .enumerate()
+            .take(end.region + 1)
+            .skip(start.region)
+        {
+            if ri > start.region && !self.blocks[region.block].continued {
+                output.push('\n');
+            }
+            for (ti, text) in region.texts.iter().enumerate() {
+                let key = (ri, ti);
+                if key < (start.region, start.text) || key > (end.region, end.text) {
+                    continue;
+                }
+                if ti > 0 && key > (start.region, start.text) {
+                    output.push(
+                        if matches!(self.blocks[region.block].body, Body::Table(_)) {
+                            '\t'
+                        } else {
+                            ' '
+                        },
+                    );
+                }
+                for (li, line) in text.buffer.lines.iter().enumerate() {
+                    let base = Position {
+                        region: ri,
+                        text: ti,
+                        line: li,
+                        byte: 0,
+                    };
+                    let source = line.text();
+                    if (base.region, base.text, base.line) < (start.region, start.text, start.line)
+                        || base > end
+                    {
+                        continue;
+                    }
+                    let from = if (ri, ti, li) == (start.region, start.text, start.line) {
+                        start.byte
+                    } else {
+                        0
+                    };
+                    let to = if (ri, ti, li) == (end.region, end.text, end.line) {
+                        end.byte
+                    } else {
+                        source.len()
+                    };
+                    if li > 0 && (ri, ti, li) > (start.region, start.text, start.line) {
+                        output.push('\n');
+                    }
+                    if let Some(slice) = source.get(from..to) {
+                        output.push_str(slice);
+                    }
+                }
+            }
+        }
+        Some(output)
     }
 
     pub fn anchor(&mut self, anchor: &str) {
@@ -470,7 +642,17 @@ impl Renderer {
         let l = &mut self.layout;
         l.links.clear();
         let first = l.regions.partition_point(|r| r.end < scroll);
-        for region in l.regions[first..].iter().take_while(|r| r.y < limit) {
+        let selected = self
+            .selection
+            .map(Selection::ordered)
+            .filter(|(a, b)| a != b);
+        for (ri, region) in l
+            .regions
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take_while(|(_, r)| r.y < limit)
+        {
             for &(rect, color) in &region.rectangles {
                 frame.rect(
                     Rect {
@@ -506,7 +688,7 @@ impl Renderer {
                     colors.code,
                 );
             }
-            for text in &region.texts {
+            for (ti, text) in region.texts.iter().enumerate() {
                 let ox = text.x.round();
                 let oy = (text.y - scroll).round();
                 for run in text.buffer.layout_runs() {
@@ -526,8 +708,22 @@ impl Renderer {
                             w: glyph.w.min((text.clip.x + text.clip.w - x).max(0.)),
                             h: run.line_height,
                         };
-                        if run_rect.w <= 0. {
-                            continue;
+                        if run_rect.w > 0.
+                            && let Some((a, b)) = selected
+                        {
+                            let start = Position {
+                                region: ri,
+                                text: ti,
+                                line: run.line_i,
+                                byte: glyph.start,
+                            };
+                            let end = Position {
+                                byte: glyph.end,
+                                ..start
+                            };
+                            if start < b && end > a {
+                                frame.rect(run_rect, colors.selection);
+                            }
                         }
                         let color = if ink.link.is_some() {
                             colors.accent
@@ -556,6 +752,9 @@ impl Renderer {
                                 }
                             },
                         );
+                        if run_rect.w <= 0. {
+                            continue;
+                        }
                         if ink.strike {
                             frame.rect(
                                 Rect {
@@ -825,6 +1024,38 @@ impl Frame<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selecting_words_and_a_drag_across_blocks_copies_rendered_text() {
+        let cfg = Config::default();
+        let blocks = crate::document::parse(
+            "One café word\n\nAnother line.",
+            Format::Markdown,
+            false,
+            false,
+        );
+        let mut view = Renderer::new(cfg, Format::Markdown, blocks).unwrap();
+        view.resize(500, 300, 1.);
+        view.draw(&mut vec![0; 500 * 300]);
+        let first = Position {
+            region: 0,
+            text: 0,
+            line: 0,
+            byte: 6,
+        };
+        view.select_word(first);
+        assert_eq!(view.selected_text().as_deref(), Some("café"));
+        view.select_between(
+            Position {
+                region: 1,
+                text: 0,
+                line: 0,
+                byte: 7,
+            },
+            Position { byte: 4, ..first },
+        );
+        assert_eq!(view.selected_text().as_deref(), Some("café word\nAnother"));
+    }
 
     #[test]
     fn paints_document_without_laying_out_all_input() {
