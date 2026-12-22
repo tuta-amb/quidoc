@@ -3,6 +3,7 @@ mod config;
 mod document;
 mod media;
 mod render;
+mod search;
 
 use config::Config;
 use document::Format;
@@ -23,7 +24,7 @@ use std::{
 use winit::{
     application::ApplicationHandler,
     dpi::LogicalSize,
-    event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
+    event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent},
     event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy},
     keyboard::{Key, ModifiersState, NamedKey},
     window::{CursorIcon, Window, WindowId},
@@ -32,6 +33,7 @@ use winit::{
 const HELP: &str = "Usage: quidoc [-f markdown|plain|html] [--config FILE] [--local-images] [--web-images] [FILE|-]\n\
 Reads a UTF-8 file or piped stdin. Markdown (GFM) is the default.\n\
 Scroll using wheel, arrows, j/k, Space, Page Up/Down, or Home/End.\n\
+Find text with Ctrl-F or /, then Enter / Shift-Enter.\n\
 Use +, -, or 0 to zoom, and q or Escape to close.";
 const MAX_INPUT: u64 = 16 * 1024 * 1024;
 const PREVIEW_FROM: usize = 384 * 1024;
@@ -308,10 +310,11 @@ impl ApplicationHandler<AppEvent> for Viewer {
                 self.renderer
                     .resize(size.width, size.height, window.scale_factor() as f32);
                 let surface = self.surface.as_mut().expect("window has a surface");
+                let mut working = false;
                 let result = (|| {
                     surface.resize(width, height)?;
                     let mut buffer = surface.buffer_mut()?;
-                    self.renderer.draw(&mut buffer);
+                    working = self.renderer.draw(&mut buffer);
                     window.pre_present_notify();
                     buffer.present()
                 })();
@@ -324,6 +327,9 @@ impl ApplicationHandler<AppEvent> for Viewer {
                         if env::var_os("QUIDOC_TRACE").is_some() {
                             eprintln!("quidoc: submitted first document frame");
                         }
+                    }
+                    if working {
+                        window.request_redraw();
                     }
                     self.finish_document_in_background();
                     if let Some((mut db, locale)) = self.renderer.fallback_job() {
@@ -387,6 +393,9 @@ impl ApplicationHandler<AppEvent> for Viewer {
                 let Some(p) = self.cursor else {
                     return;
                 };
+                if self.renderer.over_search(p.1) {
+                    return;
+                }
                 let now = Instant::now();
                 let double = self.last_click.take().is_some_and(|(time, origin)| {
                     now.duration_since(time) < Duration::from_millis(450)
@@ -422,6 +431,9 @@ impl ApplicationHandler<AppEvent> for Viewer {
                 let Some((x, y)) = self.cursor else {
                     return;
                 };
+                if self.renderer.over_search(y) {
+                    return;
+                }
                 self.last_click = Some((Instant::now(), (x, y)));
                 let Some(target) = down
                     .link
@@ -445,11 +457,44 @@ impl ApplicationHandler<AppEvent> for Viewer {
                 self.modifiers = m.state();
                 false
             }
+            WindowEvent::Ime(Ime::Commit(text)) if self.renderer.search.open => {
+                self.renderer.search_edit(Some(&text));
+                true
+            }
             WindowEvent::KeyboardInput {
                 event,
                 is_synthetic: false,
                 ..
             } if event.state == ElementState::Pressed => {
+                let key = event.logical_key.as_ref();
+                let ctrl = self.modifiers.control_key();
+                let find = (ctrl && matches!(key, Key::Character("f" | "F")))
+                    || (!self.renderer.search.open && !ctrl && matches!(key, Key::Character("/")));
+                if find {
+                    self.renderer.search.open = true;
+                    self.pointer_down = None;
+                    window.set_ime_allowed(true);
+                    window.request_redraw();
+                    return;
+                }
+                if self.renderer.search.open {
+                    match key {
+                        Key::Named(NamedKey::Escape) => {
+                            self.renderer.search_close();
+                            window.set_ime_allowed(false);
+                        }
+                        Key::Named(NamedKey::Enter) if !self.loading => {
+                            self.renderer.search_next(self.modifiers.shift_key());
+                        }
+                        Key::Named(NamedKey::Backspace) => self.renderer.search_edit(None),
+                        _ if !ctrl && let Some(text) = event.text.as_deref() => {
+                            self.renderer.search_edit(Some(text))
+                        }
+                        _ => return,
+                    }
+                    window.request_redraw();
+                    return;
+                }
                 let step = 40. * window.scale_factor() as f32;
                 let page = self.renderer.viewport() * 0.86;
                 if self.modifiers.control_key() {

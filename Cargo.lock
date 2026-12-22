@@ -1656,6 +1656,7 @@ dependencies = [
  "cosmic-text",
  "ego-tree",
  "image",
+ "memchr",
  "open",
  "percent-encoding",
  "scraper",

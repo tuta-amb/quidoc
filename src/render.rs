@@ -1,13 +1,16 @@
 use crate::{
     config::{Config, Rgb},
     document::{Align, Block, Body, Format, Ink, Span, TableRow},
+    search::{Search, Target},
 };
 use cosmic_text::{
-    Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, Style, SwashCache, Weight, fontdb,
+    Attrs, BidiParagraphs, Buffer, Color, Family, FontSystem, Metrics, Shaping, Style, SwashCache,
+    Weight, fontdb,
 };
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
+    time::{Duration, Instant},
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -52,6 +55,7 @@ struct Region {
     y: f32,
     end: f32,
     block: usize,
+    row: usize,
     rectangles: Vec<(Rect, Rgb)>,
     texts: Vec<Text>,
     image: Option<Rect>,
@@ -132,6 +136,9 @@ pub struct Renderer {
     requested_images: HashSet<usize>,
     pending_images: usize,
     selection: Option<Selection>,
+    pub search: Search,
+    match_selection: Option<Selection>,
+    reveal_match: bool,
     missing_glyph: bool,
     fallback_requested: bool,
 }
@@ -181,6 +188,9 @@ impl Renderer {
             requested_images: HashSet::new(),
             pending_images: 0,
             selection: None,
+            search: Search::default(),
+            match_selection: None,
+            reveal_match: false,
             missing_glyph: false,
             fallback_requested,
         })
@@ -201,6 +211,9 @@ impl Renderer {
 
     pub fn replace_document(&mut self, blocks: Vec<Block>) {
         self.blocks = blocks;
+        self.search.replace_document();
+        self.match_selection = None;
+        self.reveal_match = false;
         self.layout = Layout {
             y: self.view.margin,
             ..Layout::default()
@@ -213,6 +226,7 @@ impl Renderer {
             y: self.view.margin,
             ..Layout::default()
         };
+        self.match_selection = None;
         self.swash = SwashCache::new();
         self.selection = None;
     }
@@ -432,7 +446,7 @@ impl Renderer {
     }
 
     fn maximum(&self) -> f32 {
-        (self.layout.y + self.view.margin - self.view.height as f32).max(0.)
+        (self.layout.y + self.view.margin + self.search_height() - self.view.height as f32).max(0.)
     }
 
     fn layout_to(&mut self, y: f32) {
@@ -457,6 +471,7 @@ impl Renderer {
             y: l.y,
             end: l.y,
             block: ix,
+            row: l.row,
             rectangles: vec![],
             texts: vec![],
             image: None,
@@ -663,15 +678,133 @@ impl Renderer {
         // The reserved rectangle is unchanged. Scroll and selection don't move.
     }
 
-    pub fn draw(&mut self, pixels: &mut [u32]) {
+    fn search_height(&self) -> f32 {
+        if self.search.open {
+            (36. * self.view.scale).clamp(28., self.viewport() * 0.5 + 28.)
+        } else {
+            0.
+        }
+    }
+
+    pub fn over_search(&self, y: f32) -> bool {
+        self.search.open && y >= self.viewport() - self.search_height()
+    }
+
+    pub fn search_next(&mut self, reverse: bool) {
+        let start = self
+            .layout
+            .regions
+            .get(
+                self.layout
+                    .regions
+                    .partition_point(|r| r.end <= self.scroll),
+            )
+            .map_or(self.layout.block, |r| r.block);
+        self.match_selection = None;
+        self.reveal_match = self.search.find(&self.blocks, start, reverse);
+    }
+
+    pub fn search_edit(&mut self, input: Option<&str>) {
+        match input {
+            Some(input) => self.search.append(input),
+            None => self.search.backspace(),
+        }
+        self.match_selection = None;
+        self.reveal_match = false;
+    }
+
+    pub fn search_close(&mut self) {
+        self.search.close();
+        self.match_selection = None;
+        self.reveal_match = false;
+    }
+
+    fn match_position(&self, target: Target, byte: usize, raw: &str) -> Option<Position> {
+        let region = self
+            .layout
+            .regions
+            .partition_point(|r| (r.block, r.row) < (target.block, target.row));
+        let r = self.layout.regions.get(region)?;
+        if (r.block, r.row) != (target.block, target.row) {
+            return None;
+        }
+        let offset = raw.as_ptr() as usize;
+        let (line, paragraph_start) =
+            BidiParagraphs::new(raw).enumerate().find_map(|(i, line)| {
+                let start = line.as_ptr() as usize - offset;
+                (start <= byte && byte <= start + line.len()).then_some((i, start))
+            })?;
+        Some(Position {
+            region,
+            text: target.text,
+            line,
+            byte: byte - paragraph_start,
+        })
+    }
+
+    /// Lay out toward a distant result in bounded slices so typing and Escape
+    /// still work while a long document is being shaped.
+    fn prepare_match(&mut self) -> bool {
+        if self.match_selection.is_some() {
+            return false;
+        }
+        let Some([_, (last, _, _)]) = self.search.match_ends() else {
+            return false;
+        };
+        if self.reveal_match {
+            let deadline = Instant::now() + Duration::from_millis(10);
+            while self.layout.block < last.block
+                || (self.layout.block == last.block && self.layout.row <= last.row)
+            {
+                if !self.layout_one() {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    return true;
+                }
+            }
+        }
+        let [(a, lo, a_text), (b, hi, b_text)] = self.search.match_ends().expect("active match");
+        let (Some(start), Some(end)) = (
+            self.match_position(a, lo, a_text),
+            self.match_position(b, hi, b_text),
+        ) else {
+            self.reveal_match = false;
+            return false;
+        };
+        self.match_selection = Some(Selection { start, end });
+        if std::mem::take(&mut self.reveal_match) {
+            let visible = self.viewport() - self.search_height();
+            let text = &self.layout.regions[start.region].texts[start.text];
+            if let Some(run) = text.buffer.layout_runs().find(|r| {
+                r.line_i == start.line
+                    && r.glyphs
+                        .iter()
+                        .any(|g| g.start <= start.byte && start.byte < g.end)
+            }) {
+                let top = text.y + run.line_top;
+                if top < self.scroll || top + run.line_height > self.scroll + visible {
+                    self.scroll = (top - visible * 0.28).max(0.);
+                }
+            }
+        }
+        false
+    }
+
+    pub fn draw(&mut self, pixels: &mut [u32]) -> bool {
         let v = self.view;
         let bottom = self.scroll + v.height as f32;
         self.layout_to(bottom);
+        let working = self.prepare_match();
+        if self.search.open {
+            self.layout_to(self.scroll + v.height as f32);
+        }
         if self.layout.block == self.blocks.len() {
             self.scroll = self.scroll.min(self.maximum());
         }
         let scroll = self.scroll.round();
-        let limit = scroll + v.height as f32;
+        let bar = self.search_height();
+        let limit = scroll + v.height as f32 - bar;
         let colors = &self.config.colors;
         let mut frame = Frame {
             pixels,
@@ -686,6 +819,7 @@ impl Renderer {
             .selection
             .map(Selection::ordered)
             .filter(|(a, b)| a != b);
+        let found = self.match_selection.map(Selection::ordered);
         for (ri, region) in l
             .regions
             .iter()
@@ -749,9 +883,7 @@ impl Renderer {
                             w: glyph.w.min((text.clip.x + text.clip.w - x).max(0.)),
                             h: run.line_height,
                         };
-                        if run_rect.w > 0.
-                            && let Some((a, b)) = selected
-                        {
+                        if run_rect.w > 0. && (selected.is_some() || found.is_some()) {
                             let start = Position {
                                 region: ri,
                                 text: ti,
@@ -762,7 +894,20 @@ impl Renderer {
                                 byte: glyph.end,
                                 ..start
                             };
-                            if start < b && end > a {
+                            let inside = |selection: Option<(Position, Position)>| {
+                                selection.is_some_and(|(a, b)| start < b && end > a)
+                            };
+                            if inside(found) {
+                                frame.rect(run_rect, colors.selection);
+                                frame.rect(
+                                    Rect {
+                                        y: run_rect.y + run_rect.h - v.scale.max(1.),
+                                        h: v.scale.max(1.),
+                                        ..run_rect
+                                    },
+                                    colors.accent,
+                                );
+                            } else if inside(selected) {
                                 frame.rect(run_rect, colors.selection);
                             }
                         }
@@ -848,6 +993,80 @@ impl Renderer {
                 colors.border,
             );
         }
+        if self.search.open {
+            let width = v.width as f32;
+            let y = v.height as f32 - bar;
+            frame.rect(
+                Rect {
+                    x: 0.,
+                    y,
+                    w: width,
+                    h: bar,
+                },
+                colors.code,
+            );
+            frame.rect(
+                Rect {
+                    x: 0.,
+                    y,
+                    w: width,
+                    h: 1.,
+                },
+                colors.border,
+            );
+            let label = if working {
+                "Finding…"
+            } else if self.search.no_match() {
+                "No matches"
+            } else {
+                "Find:"
+            };
+            let mut value = format!("{label} ");
+            let tail = self
+                .search
+                .query
+                .grapheme_indices(true)
+                .rev()
+                .nth(((width / (9. * v.scale)) as usize).saturating_sub(20))
+                .map_or(0, |(i, _)| i);
+            if tail > 0 {
+                value.push('…');
+            }
+            value.push_str(&self.search.query[tail..]);
+            value.push('|');
+            let content = [Span {
+                text: value,
+                ink: Ink::default(),
+            }];
+            let mut shaper = Shaper {
+                fonts: &mut self.fonts,
+                config: &self.config,
+                scale: v.scale,
+            };
+            let text = shaper.text(
+                &content,
+                10. * v.scale,
+                y + 5. * v.scale,
+                (width - 20. * v.scale).max(1.),
+                0.85,
+                Align::Start,
+            );
+            if let Some(run) = text.buffer.layout_runs().next() {
+                for glyph in run.glyphs {
+                    let physical =
+                        glyph.physical((text.x.round(), (text.y + run.line_y).round()), 1.);
+                    self.swash.with_pixels(
+                        &mut self.fonts,
+                        physical.cache_key,
+                        colors.foreground.cosmic(),
+                        |dx, dy, pixel| {
+                            frame.blend(physical.x + dx, physical.y + dy, pixel);
+                        },
+                    );
+                }
+            }
+        }
+        working
     }
 }
 

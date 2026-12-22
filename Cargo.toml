@@ -16,6 +16,7 @@ scraper = { version = "0.24", default-features = false }
 ego-tree = "0.10"
 slug = "0.1"
 cosmic-text = "0.14"
+memchr = "2"
 softbuffer = { version = "0.4", default-features = false, features = ["wayland", "wayland-dlopen"] }
 serde = { version = "1", features = ["derive"] }
 toml = "0.9"
