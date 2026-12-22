@@ -304,7 +304,14 @@ impl Renderer {
                     ));
                 }
                 if !block.marker.is_empty() {
-                    let mark_x = (x - 35. * v.scale).max(v.x);
+                    let marker_width = (c.typography.font_size
+                        * 0.72
+                        * block.marker.chars().count() as f32
+                        * v.scale)
+                        .max(30. * v.scale);
+                    // Markers may hang into the reading column's left margin. Keeping
+                    // them inside the indent alone wraps a checkbox in wide font faces.
+                    let mark_x = (x - marker_width - 6. * v.scale).max(0.);
                     let span = Span {
                         text: block.marker.clone(),
                         ink: Ink {
